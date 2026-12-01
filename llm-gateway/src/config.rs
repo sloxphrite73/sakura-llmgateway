@@ -150,6 +150,163 @@ fn default_upstream_read_timeout_secs() -> u64 {
     300
 }
 
+// ---------------------------------------------------------------------------
+// Network proxy (proxy-settings consensus, 2026-12)
+// ---------------------------------------------------------------------------
+
+/// Outbound proxy mode for ALL gateway traffic (inference, count_tokens,
+/// upstream model fetches, balance polling, catalog refresh). `auto`
+/// (default) = the reqwest default behavior the gateway always had: follow
+/// `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` env vars (env users keep
+/// working bit-for-bit after upgrading). `direct` = never proxy, explicitly.
+/// `manual` = `proxy_url` overrides everything, env vars included (once a
+/// manual proxy is set reqwest stops reading env detection, so a stale
+/// `NO_PROXY` var cannot surprise a manual user).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProxyMode {
+    Auto,
+    Direct,
+    Manual,
+}
+
+impl Default for ProxyMode {
+    fn default() -> Self {
+        Self::Auto
+    }
+}
+
+/// Per-provider proxy override. `inherit` (default) = the global `proxy_mode`
+/// decides; `direct` = this provider never goes through a proxy (the domestic
+/// providers in a mixed pool); `manual` = this provider uses its own
+/// `proxy_url`, ignoring the global setting. Loopback base_urls are always
+/// direct regardless of any of this (see [`is_loopback_url`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderProxyMode {
+    Inherit,
+    Direct,
+    Manual,
+}
+
+impl Default for ProviderProxyMode {
+    fn default() -> Self {
+        Self::Inherit
+    }
+}
+
+/// Proxy URL schemes the gateway accepts. `socks5` = local DNS resolution,
+/// `socks5h` = the proxy resolves the hostname (usually steadier behind a
+/// firewall). reqwest implements the socks family in hyper-util (the `socks`
+/// feature is an EMPTY feature — no new dependencies), and without the
+/// feature a `socks5://` URL parses fine but then fails at connect with a
+/// misleading error, which is why the scheme is also validated at save time.
+pub const PROXY_SCHEMES: [&str; 4] = ["http", "https", "socks5", "socks5h"];
+
+/// Validate a proxy URL: known scheme + non-empty authority. Credentials may
+/// be embedded (`http://user:pass@host:port` — reqwest turns them into Proxy
+/// Basic auth, or SOCKS username/password auth for socks5://).
+pub fn validate_proxy_url(url: &str) -> Result<(), String> {
+    let url = url.trim();
+    let (scheme, rest) = url
+        .split_once("://")
+        .ok_or("proxy url must look like scheme://host[:port]")?;
+    if !PROXY_SCHEMES.contains(&scheme.to_ascii_lowercase().as_str()) {
+        return Err(format!(
+            "proxy url scheme `{scheme}` is not supported (use http/https/socks5/socks5h)"
+        ));
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return Err("proxy url host is empty".into());
+    }
+    Ok(())
+}
+
+/// Final-state validation for a (mode, url) pair: `manual` requires a valid
+/// URL; a non-empty URL must be valid whatever the mode (a typo should fail
+/// at save time, not sit dormant until someone switches to manual).
+pub fn validate_proxy(mode: ProxyMode, url: &str) -> Result<(), String> {
+    let url = url.trim();
+    if !url.is_empty() {
+        validate_proxy_url(url)?;
+    }
+    if mode == ProxyMode::Manual && url.is_empty() {
+        return Err("manual proxy mode requires a proxy url".into());
+    }
+    Ok(())
+}
+
+fn provider_proxy_is_inherit(m: &ProviderProxyMode) -> bool {
+    matches!(m, ProviderProxyMode::Inherit)
+}
+
+/// True when a URL's host is a loopback address (localhost / 127.0.0.1 / ::1).
+/// Loopback upstreams (mock_upstream, local test servers) NEVER go through a
+/// proxy, whatever the settings say — a manual proxy silently breaking every
+/// local test setup is a support trap (reqwest has no built-in loopback
+/// bypass). The `127.0.0.1.evil.com` suffix shape must not match.
+pub fn is_loopback_url(url: &str) -> bool {
+    let Some((_, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = match authority.strip_prefix('[') {
+        // "[::1]:8443" → "::1"
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        // "127.0.0.1:9001" — an unbracketed authority is never raw IPv6, so
+        // the last ':' is the port separator.
+        None => authority.rsplit_once(':').map(|(h, _)| h).unwrap_or(authority),
+    };
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
+}
+
+/// Which upstream client a request should use after the loopback hard rule
+/// and the provider→global override chain. Pure; unit-tested.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProxyDecision {
+    /// The reqwest default: honor the HTTP(S)_PROXY/NO_PROXY env vars.
+    /// This is exactly the pre-setting behavior, preserved under `auto`.
+    Auto,
+    /// No proxy, ever (reqwest `ClientBuilder::no_proxy()` — also disables
+    /// env detection).
+    Direct,
+    /// All traffic through this URL; env vars are ignored entirely.
+    Manual(String),
+}
+
+/// Resolve the effective proxy decision for one provider's traffic:
+/// ① a loopback base_url is always Direct; ② a provider override (direct or
+/// a manual URL); ③ `inherit`/`None` → the global mode. `provider_mode` is
+/// `None` for gateway-global calls (catalog refresh) — no base_url, no
+/// override. An invalid manual URL can only reach here through a hand-edited
+/// config file (every write path validates) — it degrades to Auto instead of
+/// breaking traffic.
+pub fn effective_proxy(
+    global_mode: ProxyMode,
+    global_url: &str,
+    provider_mode: Option<ProviderProxyMode>,
+    provider_url: &str,
+    base_url: &str,
+) -> ProxyDecision {
+    if is_loopback_url(base_url) {
+        return ProxyDecision::Direct;
+    }
+    let manual = |url: &str| match validate_proxy_url(url) {
+        Ok(()) => ProxyDecision::Manual(url.trim().to_string()),
+        Err(_) => ProxyDecision::Auto,
+    };
+    match provider_mode {
+        Some(ProviderProxyMode::Direct) => ProxyDecision::Direct,
+        Some(ProviderProxyMode::Manual) => manual(provider_url),
+        Some(ProviderProxyMode::Inherit) | None => match global_mode {
+            ProxyMode::Auto => ProxyDecision::Auto,
+            ProxyMode::Direct => ProxyDecision::Direct,
+            ProxyMode::Manual => manual(global_url),
+        },
+    }
+}
+
 /// Total upstream timeout (streams may legitimately run for many minutes).
 fn default_upstream_total_timeout_secs() -> u64 {
     900
@@ -202,6 +359,14 @@ pub struct Provider {
     /// Manual per-provider TPM cap (spec §2.2). `None` = auto.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tpm_limit: Option<u32>,
+    /// Per-provider proxy override: `inherit` (default) = the global
+    /// `proxy_mode` decides; `direct` = never proxied; `manual` = use
+    /// `proxy_url`, ignoring the global setting.
+    #[serde(default, skip_serializing_if = "provider_proxy_is_inherit")]
+    pub proxy_mode: ProviderProxyMode,
+    /// Proxy URL for this provider's `proxy_mode = "manual"`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub proxy_url: String,
 }
 
 impl Provider {
@@ -422,6 +587,17 @@ pub struct Config {
     /// a stream that keeps emitting bytes can legitimately run for a long time.
     #[serde(default = "default_upstream_total_timeout_secs")]
     pub upstream_total_timeout_secs: u64,
+    /// Outbound proxy for ALL gateway traffic (inference, count_tokens,
+    /// upstream model fetches, balance polling, catalog refresh). `auto`
+    /// (default) = follow HTTP_PROXY/HTTPS_PROXY/ALL_PROXY/NO_PROXY env vars
+    /// (the pre-setting behavior); `direct` = never; `manual` = `proxy_url`
+    /// overrides everything. Per-provider overrides live on each Provider.
+    #[serde(default)]
+    pub proxy_mode: ProxyMode,
+    /// Proxy URL for `proxy_mode = "manual"`: http/https/socks5/socks5h,
+    /// credentials may be embedded (`http://user:pass@host:port`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub proxy_url: String,
     pub auth: AuthSettings,
     pub providers: Vec<Provider>,
     /// Currency -> USD rate (e.g. `{"CNY": 0.14}`), for normalizing `bill_balance`
@@ -466,6 +642,8 @@ impl Default for Config {
             hedge_header_deadline_secs: default_hedge_header_deadline_secs(),
             upstream_read_timeout_secs: default_upstream_read_timeout_secs(),
             upstream_total_timeout_secs: default_upstream_total_timeout_secs(),
+            proxy_mode: ProxyMode::default(),
+            proxy_url: String::new(),
             auth: AuthSettings::default(),
             providers: Vec::new(),
             currency_rates: std::collections::BTreeMap::new(),
@@ -478,12 +656,68 @@ impl Default for Config {
 
 impl Config {
     /// Parse a config from a raw JSON string without touching disk. Used by the import
-    /// endpoint's validate-then-swap: the whole file is rejected on any error.
+    /// endpoint's validate-then-swap: the whole file is rejected on any error —
+    /// including proxy fields (strict; a hand-edited bad URL must not import).
     pub fn parse_str(raw: &str) -> ConfigResult<Self> {
         let mut cfg: Config = serde_json::from_str(raw)
             .map_err(|e| format!("invalid config: {e}"))?;
         cfg.normalize_strategy();
+        cfg.validate_proxy_all()?;
         Ok(cfg)
+    }
+
+    /// Strict (mode, url) validation for every level — the import paths'
+    /// counterpart of [`Self::fix_proxy_lenient`]. `manual` requires a valid
+    /// URL; any non-empty URL must be valid, whatever the mode.
+    pub fn validate_proxy_all(&self) -> ConfigResult<()> {
+        crate::config::validate_proxy(self.proxy_mode, &self.proxy_url)
+            .map_err(|e| format!("proxy: {e}"))?;
+        for p in &self.providers {
+            if p.proxy_mode == ProviderProxyMode::Manual && p.proxy_url.trim().is_empty() {
+                return Err(format!(
+                    "provider `{}`: manual proxy mode requires a proxy url",
+                    p.name
+                )
+                .into());
+            }
+            if !p.proxy_url.trim().is_empty() {
+                crate::config::validate_proxy_url(&p.proxy_url)
+                    .map_err(|e| format!("provider `{}` proxy: {e}", p.name))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Startup-load counterpart of [`Self::validate_proxy_all`]: never refuse
+    /// to start over a bad proxy field (invariant: the gateway always starts)
+    /// — warn and degrade instead (manual without a valid URL → auto/inherit;
+    /// an invalid URL is cleared so it cannot bite a later mode switch).
+    pub fn fix_proxy_lenient(&mut self) {
+        if crate::config::validate_proxy(self.proxy_mode, &self.proxy_url).is_err() {
+            eprintln!(
+                "[gateway] WARNING: proxy setting ignored (bad mode/url) — falling back to auto"
+            );
+            self.proxy_mode = ProxyMode::Auto;
+            if crate::config::validate_proxy_url(&self.proxy_url).is_err() {
+                self.proxy_url.clear();
+            }
+        }
+        for p in &mut self.providers {
+            let bad_url = !p.proxy_url.trim().is_empty()
+                && crate::config::validate_proxy_url(&p.proxy_url).is_err();
+            let bad_manual =
+                p.proxy_mode == ProviderProxyMode::Manual && p.proxy_url.trim().is_empty();
+            if bad_url || bad_manual {
+                eprintln!(
+                    "[gateway] WARNING: provider `{}` proxy setting ignored (bad url) — falling back to inherit",
+                    p.name
+                );
+                p.proxy_mode = ProviderProxyMode::Inherit;
+                if bad_url {
+                    p.proxy_url.clear();
+                }
+            }
+        }
     }
 
     pub fn load(path: &Path) -> ConfigResult<Self> {
@@ -543,6 +777,8 @@ impl Config {
         let mut cfg: Config = serde_json::from_str(raw)
             .map_err(|e| format!("failed to parse {}: {e}", path.display()))?;
         cfg.normalize_strategy();
+        // Startup load is lenient about proxy fields: never refuse to start.
+        cfg.fix_proxy_lenient();
         Ok(cfg)
     }
 
@@ -736,5 +972,157 @@ mod tests {
         let cfg: Config = serde_json::from_str(r#"{"strategy": {"sort": ["K"]}}"#).unwrap();
         assert_eq!(cfg.hedge_pool_cap, 10);
         assert_eq!(cfg.hedge_header_deadline_secs, 2);
+    }
+
+    // --- network proxy (proxy-settings consensus) ---
+
+    #[test]
+    fn proxy_url_scheme_whitelist() {
+        for ok in [
+            "http://127.0.0.1:7890",
+            "https://proxy.corp.example:8443",
+            "socks5://127.0.0.1:1080",
+            "socks5h://proxy.example:1080",
+            // embedded credentials: reqwest turns these into Proxy Basic auth
+            // (http/https) or SOCKS username/password auth (socks5)
+            "http://user:pass@127.0.0.1:7890",
+        ] {
+            assert!(validate_proxy_url(ok).is_ok(), "{ok} should pass: {:?}", validate_proxy_url(ok));
+        }
+        for bad in [
+            "",                    // nothing at all
+            "localhost:7890",      // no scheme
+            "ftp://x:1",           // unknown scheme
+            "socks5b://x:1",       // near-miss scheme typo
+            "http://",             // scheme but no host
+        ] {
+            assert!(validate_proxy_url(bad).is_err(), "{bad} should fail");
+        }
+    }
+
+    #[test]
+    fn proxy_manual_mode_requires_a_valid_url() {
+        assert!(validate_proxy(ProxyMode::Manual, "http://x:1").is_ok());
+        assert!(validate_proxy(ProxyMode::Manual, "").is_err());
+        assert!(validate_proxy(ProxyMode::Auto, "").is_ok());
+        assert!(validate_proxy(ProxyMode::Direct, "").is_ok());
+        // A non-empty URL must be valid whatever the mode — a typo should
+        // fail at save time, not sit dormant until a mode switch.
+        assert!(validate_proxy(ProxyMode::Auto, "notaurl").is_err());
+    }
+
+    #[test]
+    fn loopback_urls_are_detected_leniently() {
+        assert!(is_loopback_url("http://127.0.0.1:9001/v1"));
+        assert!(is_loopback_url("http://localhost:9001"));
+        assert!(is_loopback_url("http://localhost"));
+        assert!(is_loopback_url("https://[::1]:8443/v1"));
+        // The suffix trick must not match (bug-ledger 九-3's shape).
+        assert!(!is_loopback_url("http://127.0.0.1.evil.com:80"));
+        assert!(!is_loopback_url("https://api.openai.com/v1"));
+        assert!(!is_loopback_url("")); // no scheme → not a URL we route
+    }
+
+    #[test]
+    fn effective_proxy_matrix() {
+        use ProviderProxyMode as P;
+        use ProxyDecision as D;
+        use ProxyMode as M;
+        let f = |m, u, pm, pu, b| effective_proxy(m, u, pm, pu, b);
+        // ① the loopback hard rule beats every mode and override.
+        assert_eq!(
+            f(M::Manual, "http://p:1", Some(P::Manual), "http://q:1", "http://127.0.0.1:9001/v1"),
+            D::Direct
+        );
+        // ② provider direct overrides a manual global (domestic-direct case).
+        assert_eq!(
+            f(M::Manual, "http://p:1", Some(P::Direct), "", "https://api.example.com"),
+            D::Direct
+        );
+        // ② provider manual overrides the global.
+        assert_eq!(
+            f(M::Direct, "", Some(P::Manual), "socks5://q:1", "https://api.example.com"),
+            D::Manual("socks5://q:1".into())
+        );
+        // ③ inherit follows the global all three ways.
+        assert_eq!(f(M::Auto, "", Some(P::Inherit), "", "https://api.example.com"), D::Auto);
+        assert_eq!(f(M::Direct, "", Some(P::Inherit), "", "https://api.example.com"), D::Direct);
+        assert_eq!(
+            f(M::Manual, "http://p:1", Some(P::Inherit), "", "https://api.example.com"),
+            D::Manual("http://p:1".into())
+        );
+        // None = a gateway-global call (catalog refresh): global mode only.
+        assert_eq!(f(M::Auto, "", None, "", ""), D::Auto);
+        assert_eq!(f(M::Manual, "http://p:1", None, "", ""), D::Manual("http://p:1".into()));
+        // An invalid manual URL (only reachable via a hand-edited file) degrades
+        // to Auto rather than breaking traffic.
+        assert_eq!(f(M::Manual, "garbage", Some(P::Inherit), "", "https://api.example.com"), D::Auto);
+        assert_eq!(f(M::Auto, "", Some(P::Manual), "garbage", "https://api.example.com"), D::Auto);
+    }
+
+    #[test]
+    fn proxy_settings_default_for_legacy_configs_and_roundtrip() {
+        // Configs written before the fields existed load with auto/inherit.
+        let cfg: Config = serde_json::from_str(r#"{"api_port":8000,"ui_port":8001}"#).unwrap();
+        assert_eq!(cfg.proxy_mode, ProxyMode::Auto);
+        assert_eq!(cfg.proxy_url, "");
+        let cfg: Config = serde_json::from_str(
+            r#"{"providers":[{"id":"p","name":"P","base_url":"http://p","keys":[],"models":[]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.providers[0].proxy_mode, ProviderProxyMode::Inherit);
+        assert_eq!(cfg.providers[0].proxy_url, "");
+        // Values round-trip through a serialize/deserialize cycle.
+        let cfg: Config = serde_json::from_str(
+            r#"{"proxy_mode":"manual","proxy_url":"socks5://127.0.0.1:1080",
+                "providers":[{"id":"p","name":"P","base_url":"http://p",
+                              "proxy_mode":"direct","keys":[],"models":[]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.proxy_mode, ProxyMode::Manual);
+        assert_eq!(cfg.providers[0].proxy_mode, ProviderProxyMode::Direct);
+        let s = serde_json::to_string(&cfg).unwrap();
+        assert!(s.contains("\"proxy_mode\":\"manual\""), "{s}");
+        assert!(s.contains("\"proxy_mode\":\"direct\""), "{s}");
+        // An inherit provider serializes without the field (old-style files stay clean).
+        let cfg2: Config = serde_json::from_str(
+            r#"{"providers":[{"id":"q","name":"Q","base_url":"http://q","keys":[],"models":[]}]}"#,
+        )
+        .unwrap();
+        let s2 = serde_json::to_string_pretty(&cfg2).unwrap();
+        let v2: serde_json::Value = serde_json::from_str(&s2).unwrap();
+        assert!(
+            v2["providers"][0].get("proxy_mode").is_none(),
+            "inherit providers omit the field: {s2}"
+        );
+    }
+
+    #[test]
+    fn parse_str_rejects_bad_proxy_on_import() {
+        // manual without a url
+        assert!(Config::parse_str(r#"{"proxy_mode":"manual"}"#).is_err());
+        // invalid url, whatever the mode
+        assert!(Config::parse_str(r#"{"proxy_mode":"auto","proxy_url":"ftp://x"}"#).is_err());
+        // provider manual without a url
+        assert!(Config::parse_str(
+            r#"{"providers":[{"id":"p","name":"P","base_url":"http://p","proxy_mode":"manual","keys":[],"models":[]}]}"#
+        )
+        .is_err());
+        // provider with an invalid url
+        assert!(Config::parse_str(
+            r#"{"providers":[{"id":"p","name":"P","base_url":"http://p","proxy_url":"garbage","keys":[],"models":[]}]}"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn startup_load_degrades_bad_proxy_leniently() {
+        let dir = scratch("badproxy");
+        let path = dir.join("gateway.json");
+        std::fs::write(&path, r#"{"proxy_mode":"manual","proxy_url":"garbage"}"#).unwrap();
+        let cfg = Config::load(&path).expect("startup load must never refuse to start");
+        assert_eq!(cfg.proxy_mode, ProxyMode::Auto, "bad manual degrades to auto");
+        assert_eq!(cfg.proxy_url, "", "bad url cleared so a later switch can't bite");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

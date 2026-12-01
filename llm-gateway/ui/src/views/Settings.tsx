@@ -32,6 +32,8 @@ export function SettingsView() {
   const readTimeoutRef = useRef<HTMLInputElement>(null);
   const hedgeCapRef = useRef<HTMLInputElement>(null);
   const hedgeDlRef = useRef<HTMLInputElement>(null);
+  const proxyModeRef = useRef<HTMLSelectElement>(null);
+  const proxyUrlRef = useRef<HTMLInputElement>(null);
   const apiPortRef = useRef<HTMLInputElement>(null);
   const uiPortRef = useRef<HTMLInputElement>(null);
   const authRef = useRef<HTMLInputElement>(null);
@@ -59,6 +61,10 @@ export function SettingsView() {
         upstream_read_timeout_secs: +(readTimeoutRef.current ? readTimeoutRef.current.value : 0) || 300,
         hedge_pool_cap: +(hedgeCapRef.current ? hedgeCapRef.current.value : 0) || 10,
         hedge_header_deadline_secs: +(hedgeDlRef.current ? hedgeDlRef.current.value : 0) || 2,
+        // Outbound proxy (auto = follow HTTP_PROXY/HTTPS_PROXY env vars; direct =
+        // never; manual = the URL below overrides everything).
+        proxy_mode: proxyModeRef.current ? proxyModeRef.current.value : 'auto',
+        proxy_url: proxyUrlRef.current ? proxyUrlRef.current.value.trim() : '',
       });
       await refresh();
       toast(t('已保存'));
@@ -114,6 +120,21 @@ export function SettingsView() {
             <label className="field"><span>{t('上游读取超时（秒）')}</span><input ref={readTimeoutRef} type="number" defaultValue={s.upstream_read_timeout_secs != null ? s.upstream_read_timeout_secs : 300} /></label>
             <label className="field"><span>{t('竞速池容量')}</span><input ref={hedgeCapRef} type="number" defaultValue={s.hedge_pool_cap != null ? s.hedge_pool_cap : 10} /></label>
             <label className="field"><span>{t('指针响应头等待（秒，超时入池）')}</span><input ref={hedgeDlRef} type="number" defaultValue={s.hedge_header_deadline_secs != null ? s.hedge_header_deadline_secs : 2} /></label>
+            <label className="field"><span>{t('网络代理')}</span>
+              <select ref={proxyModeRef} aria-label={t('网络代理')} defaultValue={s.proxy_mode || 'auto'}>
+                <option value="auto">{t('自动（跟随环境变量）')}</option>
+                <option value="direct">{t('直连')}</option>
+                <option value="manual">{t('手动')}</option>
+              </select>
+            </label>
+            <label className="field"><span>{t('代理地址')}</span>
+              <input
+                ref={proxyUrlRef}
+                aria-label={t('代理地址')}
+                placeholder="http://127.0.0.1:7890 · socks5://…"
+                defaultValue={s.proxy_url || ''}
+              />
+            </label>
             <label className="field"><span>{t('429 视为不消耗配额')}</span><input ref={rlFreeRef} type="checkbox" defaultChecked={!!s.rate_limit_assume_free} /></label>
             <label className="field"><span>{t('API 端口')}</span><input ref={apiPortRef} type="number" defaultValue={s.api_port || 8000} /></label>
             <label className="field"><span>{t('UI 端口')}</span><input ref={uiPortRef} type="number" defaultValue={s.ui_port || 8001} /></label>

@@ -852,6 +852,8 @@ mod tests {
             output_price_table: BTreeMap::new(),
             rpm_limit: None,
             tpm_limit: None,
+            proxy_mode: Default::default(),
+            proxy_url: String::new(),
         };
         let pb = Provider {
             id: "pb".into(),
@@ -867,6 +869,8 @@ mod tests {
             output_price_table: BTreeMap::new(),
             rpm_limit: None,
             tpm_limit: None,
+            proxy_mode: Default::default(),
+            proxy_url: String::new(),
         };
         let groups = vec![ModelGroup {
             id: "gpt-4o".into(),
@@ -996,6 +1000,8 @@ mod tests {
             output_price_table: BTreeMap::new(),
             rpm_limit: None,
             tpm_limit: None,
+            proxy_mode: Default::default(),
+            proxy_url: String::new(),
         };
         let cfg = Config { providers: vec![p], model_groups: vec![], ..Default::default() };
         let set = build_candidates(&cfg, "ps/m").unwrap();

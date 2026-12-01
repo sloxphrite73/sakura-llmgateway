@@ -111,6 +111,13 @@ const EN: Record<string, string> = {
   /* theme picker */
   '主题':'Themes', '点击卡片即时切换 · 保存在网关配置':'Click a card to apply instantly · saved in gateway config',
   '浅色':'Light', '深色':'Dark',
+  /* network proxy (proxy-settings consensus) */
+  '网络代理':'Network proxy', '自动（跟随环境变量）':'Auto (follow env vars)', '直连':'Direct', '手动':'Manual',
+  '代理地址':'Proxy URL', '代理模式':'Proxy mode', '跟随全局':'Follow global', '自定义代理':'Custom proxy',
+  '覆盖全局代理设置 · 环回地址永远直连':'Overrides the global proxy · loopback is always direct',
+  '连通性':'Connectivity', '测试连接':'Test connection', '测试中…':'Testing…',
+  '连通 · HTTP {code} · {ms}ms':'Reachable · HTTP {code} · {ms}ms',
+  '不通 · {ms}ms · {err}':'Unreachable · {ms}ms · {err}',
 };
 
 export function t(k: string): string {

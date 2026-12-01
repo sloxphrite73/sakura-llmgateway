@@ -1,8 +1,104 @@
-use crate::config::{self, Config};
+use crate::config::{self, Config, ProxyDecision};
 use crate::stats::Stats;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+// ---------------------------------------------------------------------------
+// Proxy-aware upstream clients (proxy-settings consensus, 2026-12)
+// ---------------------------------------------------------------------------
+
+/// One cached reqwest client per proxy decision (see `App::client_for_provider`).
+/// `auto` = the plain builder (reqwest reads HTTP_PROXY/HTTPS_PROXY/ALL_PROXY/
+/// NO_PROXY itself — exactly the behavior before the setting existed);
+/// `direct` = `ClientBuilder::no_proxy`; `manual` = one client per DISTINCT
+/// proxy URL so providers sharing a proxy also share its connection pool.
+#[derive(Debug)]
+pub(crate) struct ClientCache {
+    auto: reqwest::Client,
+    direct: reqwest::Client,
+    manual: HashMap<String, reqwest::Client>,
+}
+
+/// Build one client for a decision. `auto` deliberately makes NO proxy calls:
+/// with none set, reqwest keeps its env-var detection — the pre-setting
+/// behavior `mode = auto` promises to preserve.
+pub(crate) fn build_client(read_timeout: Duration, decision: &ProxyDecision) -> reqwest::Client {
+    let mut b = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(read_timeout);
+    match decision {
+        ProxyDecision::Auto => {}
+        ProxyDecision::Direct => {
+            b = b.no_proxy();
+        }
+        ProxyDecision::Manual(url) => {
+            // Unreachable in practice (every write path validates and
+            // build_cache filters) — degrade rather than panic.
+            match reqwest::Proxy::all(url) {
+                Ok(p) => {
+                    b = b.proxy(p);
+                }
+                Err(_) => {
+                    b = b.no_proxy();
+                }
+            }
+        }
+    }
+    b.build().expect("failed to build http client")
+}
+
+/// The client set for one config snapshot: the auto/direct pair plus a manual
+/// client per distinct manual URL reachable from the config (global manual +
+/// every non-loopback provider manual — loopback providers resolve Direct, so
+/// they never need a client here).
+fn build_cache(cfg: &Config) -> ClientCache {
+    let read_timeout = Duration::from_secs(cfg.upstream_read_timeout_secs.max(1));
+    let mut urls: Vec<String> = Vec::new();
+    if let ProxyDecision::Manual(url) =
+        config::effective_proxy(cfg.proxy_mode, &cfg.proxy_url, None, "", "")
+    {
+        urls.push(url);
+    }
+    for p in &cfg.providers {
+        if let ProxyDecision::Manual(url) = config::effective_proxy(
+            cfg.proxy_mode,
+            &cfg.proxy_url,
+            Some(p.proxy_mode),
+            &p.proxy_url,
+            &p.base_url,
+        ) {
+            urls.push(url);
+        }
+    }
+    let mut manual: HashMap<String, reqwest::Client> = HashMap::new();
+    for url in urls {
+        manual
+            .entry(url.clone())
+            .or_insert_with(|| build_client(read_timeout, &ProxyDecision::Manual(url)));
+    }
+    ClientCache {
+        auto: build_client(read_timeout, &ProxyDecision::Auto),
+        direct: build_client(read_timeout, &ProxyDecision::Direct),
+        manual,
+    }
+}
+
+/// The config fields the client cache depends on. `write_config` compares
+/// before/after so an unrelated write (adding a key) doesn't churn pools.
+fn proxy_signature(
+    cfg: &Config,
+) -> (config::ProxyMode, String, u64, Vec<(String, config::ProviderProxyMode, String)>) {
+    (
+        cfg.proxy_mode,
+        cfg.proxy_url.clone(),
+        cfg.upstream_read_timeout_secs,
+        cfg.providers
+            .iter()
+            .map(|p| (p.id.clone(), p.proxy_mode, p.proxy_url.clone()))
+            .collect(),
+    )
+}
 
 /// Debounce window for learned-cooldown config writes (429 storms must not churn
 /// gateway.json). The dirty flag is checked by a background flusher task.
@@ -111,7 +207,9 @@ pub(crate) struct PoolRuntime {
 pub struct App {
     pub config: std::sync::RwLock<Config>,
     pub pool: Mutex<PoolRuntime>,
-    pub http: reqwest::Client,
+    /// Proxy-aware upstream clients (auto / direct / per-URL manual), rebuilt
+    /// when proxy-relevant config fields change — see `client_for_provider`.
+    pub clients: std::sync::RwLock<ClientCache>,
     pub config_path: std::path::PathBuf,
     /// Request statistics, persisted into gateway.json (merged with the config under
     /// the `stats` field) on the periodic flush + on every config change.
@@ -574,6 +672,7 @@ mod tests {
             has_bill_balance_api: false,
             price_table: Default::default(), output_price_table: Default::default(),
             rpm_limit: None, tpm_limit: None,
+            proxy_mode: Default::default(), proxy_url: String::new(),
         });
         let app = App::new(cfg, dir.join("gateway.json"));
         let p = app.read_config().providers[0].clone();
@@ -635,6 +734,8 @@ mod tests {
             output_price_table: Default::default(),
             rpm_limit: None,
             tpm_limit: None,
+            proxy_mode: Default::default(),
+            proxy_url: String::new(),
         });
         let app = App::new(cfg, dir.join("gateway.json"));
         (app, dir.to_string_lossy().into_owned())
@@ -804,24 +905,13 @@ pub(crate) fn mask_key(k: &str) -> String {
 }
 impl App {
     pub fn new(config: Config, config_path: std::path::PathBuf) -> Self {
-        let read_timeout_secs = config.upstream_read_timeout_secs.max(1);
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            // Per-read inactivity timeout: a stalled upstream (accepted the
-            // connection, never sends a byte) must eventually fail the attempt
-            // instead of blocking for the whole total timeout — the user once saw
-            // a 25-minute "no reaction".
-            //
-            // It is measured from the send, so it also bounds the wait for
-            // response headers, i.e. the provider's prefill. That is why the value
-            // is configurable and defaults to 300s: a 400K-token prompt routinely
-            // needs minutes before the first byte, and the previous hard-coded
-            // 120s turned every long-context request into a "network error" that
-            // rotated keys and re-sent the whole body. Long streams are unaffected
-            // either way: the clock resets on every received byte.
-            .read_timeout(Duration::from_secs(read_timeout_secs))
-            .build()
-            .expect("failed to build http client");
+        // The proxy-aware client set is built from the startup config and
+        // rebuilt whenever a write changes the proxy signature (see
+        // write_config). The read timeout is baked into every client, so
+        // changing `upstream_read_timeout_secs` used to require a restart
+        // (the old single client was built here, once) — it is part of the
+        // signature and is now genuinely hot.
+        let clients = std::sync::RwLock::new(build_cache(&config));
         let stats_path = config_path.with_file_name("stats.json");
         // Stats now live inside gateway.json (under `stats`, merged with the config).
         // Load from there; if absent (pre-merge gateway.json), migrate from the legacy
@@ -836,7 +926,7 @@ impl App {
         Self {
             config: std::sync::RwLock::new(config),
             pool: Mutex::new(PoolRuntime::default()),
-            http,
+            clients,
             config_path,
             stats: Mutex::new(stats),
             stats_path,
@@ -915,14 +1005,71 @@ impl App {
         self.config.read().unwrap().clone()
     }
 
+    /// The upstream client for provider-scoped calls (inference — classic and
+    /// every hedge fire —, count_tokens, upstream model fetch, balance
+    /// polling). Loopback providers always get the direct client (the hard
+    /// rule); otherwise the provider override, else the global mode.
+    pub fn client_for_provider(&self, provider: &crate::config::Provider) -> reqwest::Client {
+        let cfg = self.read_config();
+        let decision = config::effective_proxy(
+            cfg.proxy_mode,
+            &cfg.proxy_url,
+            Some(provider.proxy_mode),
+            &provider.proxy_url,
+            &provider.base_url,
+        );
+        self.client_for_decision(&decision)
+    }
+
+    /// The client for gateway-global outbound calls (free-catalog refresh):
+    /// the global proxy setting, no provider override involved.
+    pub fn global_client(&self) -> reqwest::Client {
+        let cfg = self.read_config();
+        let decision = config::effective_proxy(cfg.proxy_mode, &cfg.proxy_url, None, "", "");
+        self.client_for_decision(&decision)
+    }
+
+    fn client_for_decision(&self, decision: &ProxyDecision) -> reqwest::Client {
+        let cache = self.clients.read().unwrap();
+        match decision {
+            ProxyDecision::Auto => cache.auto.clone(),
+            ProxyDecision::Direct => cache.direct.clone(),
+            ProxyDecision::Manual(url) => cache
+                .manual
+                .get(url)
+                .cloned()
+                // Unreachable in practice: build_cache pre-builds a client
+                // for every distinct manual URL in the config and every
+                // write path rebuilds. Degrade rather than panic.
+                .unwrap_or_else(|| cache.auto.clone()),
+        }
+    }
+
+    /// Rebuild the client cache from the current config. Called at startup
+    /// (via build_cache in App::new), after config imports (which swap the
+    /// config outside write_config), and by write_config when the proxy
+    /// signature changed. Dropping the old clients does not kill in-flight
+    /// requests — each holds its own clone (reqwest::Client is an Arc).
+    pub(crate) fn rebuild_clients(&self) {
+        let cfg = self.read_config();
+        *self.clients.write().unwrap() = build_cache(&cfg);
+    }
+
     pub fn write_config<F: FnOnce(&mut Config)>(&self, f: F) -> Config {
-        let snapshot = {
+        let (snapshot, proxy_changed) = {
             let mut cfg = self.config.write().unwrap();
+            let before = proxy_signature(&cfg);
             f(&mut cfg);
-            cfg.clone()
+            let after = proxy_signature(&cfg);
+            (cfg.clone(), before != after)
         }; // write lock dropped before save_all (which re-locks config for read)
         if !self.save_all() {
             eprintln!("[gateway] WARNING: failed to persist gateway.json");
+        }
+        if proxy_changed {
+            // Hot effect: the new proxy setting takes over for every request
+            // from here on; in-flight requests finish on the old clients.
+            self.rebuild_clients();
         }
         snapshot
     }

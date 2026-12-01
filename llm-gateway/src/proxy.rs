@@ -173,8 +173,11 @@ async fn call_upstream(
     payload: &serde_json::Value,
 ) -> Result<reqwest::Response, reqwest::Error> {
     let total = app.read_config().upstream_total_timeout_secs.max(1);
+    // Proxy-aware client: loopback/direct/manual resolved per the provider's
+    // effective proxy setting (classic + every hedge fire go through here).
+    let client = app.client_for_provider(provider);
     let builder = apply_upstream_auth(
-        app.http.post(url).timeout(Duration::from_secs(total)),
+        client.post(url).timeout(Duration::from_secs(total)),
         key_secret,
         provider.protocol(),
     );
@@ -336,7 +339,9 @@ pub async fn anthropic_count_tokens(
                 format!("{base}/v1/messages/count_tokens")
             };
             let builder = apply_upstream_auth(
-                app.http.post(&url).timeout(Duration::from_secs(30)),
+                app.client_for_provider(&provider)
+                    .post(&url)
+                    .timeout(Duration::from_secs(30)),
                 &key,
                 Protocol::Anthropic,
             );

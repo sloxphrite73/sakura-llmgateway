@@ -111,6 +111,19 @@ dark/light + EN/中文, persisted to localStorage). By section:
   10 / 2s): a pointer waits at most that long for a fire's response headers,
   then the request joins the racing pool and the pointer walks on; the pool
   pauses the pointers while full.
+- **Network proxy** — the global outbound proxy for ALL gateway traffic
+  (inference, count_tokens, model fetches, balance polling, catalog refresh),
+  three modes:
+  - `Auto` (default) — follow the `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` /
+    `NO_PROXY` env vars (the pre-setting behavior). Note: the proxy configured
+    in Windows **system settings is NOT read** — set the env var or use manual.
+  - `Direct` — explicitly never proxy (env vars included).
+  - `Manual` — the proxy URL below overrides everything. Supports
+    `http(s)://[user:pass@]host:port` and `socks5://` / `socks5h://` (h = the
+    proxy resolves hostnames); credentials may be embedded in the URL.
+  Applies instantly on save. Each provider can override this in its own detail
+  panel (see Providers); loopback upstreams (localhost / 127.0.0.1 / ::1) are
+  ALWAYS direct, regardless of any setting.
 - **API port / UI port** — take effect after a restart.
 - **Local API auth** — off by default. When enabled, agents must present one of
   the configured keys as a Bearer token on `/v1/*`.
@@ -146,6 +159,13 @@ Each provider card manages one upstream:
   from upstream `/v1/models`.
 - **Aliases** — short names mapped to upstream model names (see section 5).
 - **Rate limits** — optional manual RPM/TPM cap (null = auto, shows live aggregate).
+- **Network proxy (per-provider override)** — `Follow global` (default, whatever
+  the settings page says) / `Direct` (this provider never goes through a proxy —
+  the domestic providers of a mixed pool) / `Custom proxy` (this provider uses
+  its own URL, ignoring the global setting). Applies instantly on save. The
+  **Test connection** button probes the provider's base_url through the FORM's
+  current values (test before saving): ANY HTTP status (404/401 included) means
+  the path works; only a transport error or a 10s timeout means it doesn't.
 
 API keys are managed from the **API Key** tab (see below), not from the provider card.
 
@@ -443,6 +463,8 @@ through byte-for-byte.
   "ui_port": 8001,
   "default_cooldown_secs": 60,
   "auth": { "enabled": false, "keys": [] },
+  "proxy_mode": "auto",
+  "proxy_url": "",
   "strategy": {
     "filter": { "lock_model_group": true, "lock_provider": true },
     "sort": ["I", "J"]
@@ -458,6 +480,8 @@ through byte-for-byte.
       "protocol": "openai",
       "rpm_limit": null,
       "tpm_limit": null,
+      "proxy_mode": "inherit",
+      "proxy_url": "",
       "keys": [
         { "id": "k-xxx", "key": "sk-...", "label": "main", "cooldown_secs": null,
           "seed_rpm": null, "seed_tpm": null, "seed_success_rate": null,
@@ -471,14 +495,29 @@ through byte-for-byte.
 }
 ```
 
+**File location** (without `--config`): the gateway looks at the
+`gateway.json` **next to the exe** first; if it is missing or damaged (its own
+`.bak` included), it falls back to `%LOCALAPPDATA%\sakura-llmgateway\gateway.json`
+— and a config found there is **copied verbatim to the exe side** at startup
+(stats included; the old file stays in place). If both primary locations hold
+nothing usable but the working directory happens to have one (legacy layout),
+it is rescued and migrated the same way. If nothing exists anywhere, a fresh
+config is created next to the exe. From then on the gateway reads and writes
+only that one file. An explicit `--config <path>` always uses exactly that
+file — no search, no migration.
+
 | Field | Meaning |
 |---|---|
 | `api_port` / `ui_port` | Local API and console ports (restart to apply) |
 | `default_cooldown_secs` | 429 cooldown when no `Retry-After` and no per-key override |
 | `auth` | Optional Bearer auth for the local `/v1` API |
+| `proxy_mode` | Global outbound proxy: `auto` (default, follow HTTP_PROXY etc. env vars) / `direct` (never) / `manual` (use `proxy_url`) |
+| `proxy_url` | Proxy URL for `proxy_mode = "manual"`; http(s) + socks5/socks5h, credentials may be embedded (`user:pass@host:port`) |
 | `keys[].cooldown_secs` | Per-key cooldown override; `null` = global default |
 | `keys[].seed_*` | Preset initial metrics (`seed_rpm`/`seed_tpm`/`seed_success_rate`/`seed_avg_tftt_ms`/`seed_tps`); auto-overridden once the key serves traffic. All optional, see §4.3 |
 | `providers[].rpm_limit` / `tpm_limit` | Manual RPM/TPM cap; `null` = no cap (console shows the live auto-detected aggregate) |
+| `providers[].proxy_mode` | Per-provider proxy override: `inherit` (default, follow the global setting) / `direct` / `manual` (use this provider's `proxy_url`) |
+| `providers[].proxy_url` | Proxy URL for this provider's `proxy_mode = "manual"` |
 | `strategy.mode` | Routing mode: `ttft` (default, hedged racing) / `classic` (sequential walk) |
 | `strategy.filter` | `lock_model_group` + `lock_provider` (both ON = exact provider+model); see §4.2 |
 | `strategy.sort` | 0–3 of A–K (ordered, no dups) — the classic-mode sort stack |
@@ -535,6 +574,7 @@ All on `http://127.0.0.1:8001`:
 | `POST /api/providers/{id}/keys` · `DELETE /api/providers/{id}/keys/{key_id}` · `PUT /api/providers/{id}/keys/{key_id}` | Add / remove keys / update a key's metric seeds |
 | `PUT /api/providers/{id}/rate-limits` | Set provider RPM/TPM limits (`{rpm_limit, tpm_limit}`, null = clear) |
 | `POST /api/strategy/dry-run` | Preview routing for a model (routed key + candidates) |
+| `POST /api/proxy/test` | Probe a provider's proxy draft (GET its base_url; any status = reachable) |
 | `DELETE /api/keys/{key_id}/cooldown` | Clear a key's cooldown **or** invalid quarantine |
 | `POST /api/providers/{id}/models` · `DELETE .../models/{model_id}` · `PUT .../models/{model_id}` | Add / remove / toggle a managed model |
 | `GET /api/providers/{id}/upstream-models` | Fetch the provider's live `/v1/models` |

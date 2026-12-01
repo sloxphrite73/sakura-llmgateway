@@ -73,11 +73,15 @@ function ProviderDetail({ p }: { p: UiProvider }) {
   const liveR = dm.rpm, liveT = dm.tpm;
   const [autoR, setAutoR] = useState(p.rpmLimit == null);
   const [autoT, setAutoT] = useState(p.tpmLimit == null);
+  const [pMode, setPMode] = useState<'inherit' | 'direct' | 'manual'>(p.pmode || 'inherit');
+  const [testing, setTesting] = useState(false);
+  const [testResult, setTestResult] = useState('');
   const nameRef = useRef<HTMLInputElement>(null);
   const urlRef = useRef<HTMLInputElement>(null);
   const protoRef = useRef<HTMLSelectElement>(null);
   const rpmRef = useRef<HTMLInputElement>(null);
   const tpmRef = useRef<HTMLInputElement>(null);
+  const pProxyUrlRef = useRef<HTMLInputElement>(null);
 
   const save = async () => {
     try {
@@ -85,6 +89,8 @@ function ProviderDetail({ p }: { p: UiProvider }) {
         name: nameRef.current ? nameRef.current.value : p.name,
         base_url: urlRef.current ? urlRef.current.value : p.base,
         protocol: protoRef.current ? protoRef.current.value : p.proto,
+        proxy_mode: pMode,
+        proxy_url: pProxyUrlRef.current ? pProxyUrlRef.current.value.trim() : '',
       });
       await api('PUT', '/api/providers/' + p.id + '/rate-limits', {
         rpm_limit: autoR ? null : Number(rpmRef.current ? rpmRef.current.value : 0),
@@ -108,6 +114,30 @@ function ProviderDetail({ p }: { p: UiProvider }) {
       console.error('delProvider', e);
       toast(t('失败: ') + (e as Error).message);
     }
+  };
+
+  /* Proxy draft test: fires at the FORM's current values (not the saved
+     config), so a URL can be tried before committing it. Any HTTP status
+     means the path works; a transport error or timeout means it doesn't. */
+  const testProxy = async () => {
+    setTesting(true);
+    setTestResult('');
+    try {
+      const r = await api<{ ok: boolean; status?: number; elapsed_ms: number; error?: string }>(
+        'POST', '/api/proxy/test', {
+          provider_id: p.id,
+          proxy_mode: pMode,
+          proxy_url: pProxyUrlRef.current ? pProxyUrlRef.current.value.trim() : '',
+        },
+      );
+      setTestResult(r.ok
+        ? tp('连通 · HTTP {code} · {ms}ms', { code: r.status != null ? r.status : '-', ms: r.elapsed_ms })
+        : tp('不通 · {ms}ms · {err}', { ms: r.elapsed_ms, err: r.error || '' }));
+    } catch (e) {
+      console.error('testProxy', e);
+      setTestResult(t('失败: ') + (e as Error).message);
+    }
+    setTesting(false);
   };
 
   return (
@@ -185,6 +215,42 @@ function ProviderDetail({ p }: { p: UiProvider }) {
           <div className="pd-field pd-row">
             <span className="lbl">{t('重置配额')}</span>
             <input className="val" aria-label={t('重置配额（token）')} type="number" defaultValue={p.resetQuota || 0} />
+          </div>
+        </div>
+      </div>
+      <div className="section">
+        <div className="section-title">{t('网络代理')} <span className="note">{t('覆盖全局代理设置 · 环回地址永远直连')}</span></div>
+        <div className="card card-pad">
+          <div className="pd-field">
+            <span className="lbl">{t('代理模式')}</span>
+            <select
+              className="val"
+              aria-label={t('代理模式')}
+              value={pMode}
+              onChange={e => setPMode(e.target.value as 'inherit' | 'direct' | 'manual')}
+            >
+              <option value="inherit">{t('跟随全局')}</option>
+              <option value="direct">{t('直连')}</option>
+              <option value="manual">{t('自定义代理')}</option>
+            </select>
+          </div>
+          <div className="pd-field">
+            <span className="lbl">{t('代理地址')}</span>
+            <input
+              className={'val mono' + (pMode !== 'manual' ? ' locked' : '')}
+              ref={pProxyUrlRef}
+              aria-label={t('代理地址')}
+              placeholder="http://127.0.0.1:7890 · socks5://…"
+              defaultValue={p.purl || ''}
+              readOnly={pMode !== 'manual'}
+            />
+          </div>
+          <div className="pd-field pd-row">
+            <span className="lbl">{t('连通性')}</span>
+            <button className="small" onClick={testProxy} disabled={testing}>
+              {testing ? t('测试中…') : t('测试连接')}
+            </button>
+            {testResult ? <span className="faint" style={{ fontSize: '0.8125rem' }}>{testResult}</span> : null}
           </div>
         </div>
       </div>

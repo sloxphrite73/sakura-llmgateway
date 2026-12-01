@@ -45,6 +45,9 @@ export interface ServerProvider {
   protocol?: string;
   rpm_limit?: number | null;
   tpm_limit?: number | null;
+  /** per-provider proxy override: 'inherit' (default) | 'direct' | 'manual' */
+  proxy_mode?: 'inherit' | 'direct' | 'manual';
+  proxy_url?: string;
   detected_metrics?: { rpm: number; tpm: number } | null;
   models?: ServerModel[];
   keys?: ServerKey[];
@@ -68,6 +71,9 @@ export interface Status {
   hedge_header_deadline_secs?: number;
   upstream_read_timeout_secs?: number;
   upstream_total_timeout_secs?: number;
+  /** global outbound proxy: 'auto' (env vars) | 'direct' | 'manual' */
+  proxy_mode?: 'auto' | 'direct' | 'manual';
+  proxy_url?: string;
   api_port: number;
   ui_port: number;
   auth?: { enabled: boolean; keys: string[] };
@@ -134,6 +140,9 @@ export interface UiProvider {
   tb: number; bb: number; rpm: number; tpm: number;
   resetAt: string; resetQuota: number;
   rpmLimit: number | null; tpmLimit: number | null;
+  /** per-provider proxy override ('inherit' | 'direct' | 'manual') + URL */
+  pmode: 'inherit' | 'direct' | 'manual';
+  purl: string;
   detectedMetrics: { rpm: number; tpm: number } | null;
   dot: string;
 }

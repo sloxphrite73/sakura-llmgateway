@@ -123,12 +123,14 @@ fn host_of(base_url: &str) -> String {
 /// in place (the 60s cadence refreshes it). Poll interval is owned by the caller.
 pub async fn poll_all(app: &App) {
     let cfg = app.read_config();
-    let http = app.http.clone(); // cheap (Arc inside reqwest::Client)
     let rates = cfg.currency_rates.clone();
     for p in &cfg.providers {
         if !p.has_bill_balance_api {
             continue;
         }
+        // Proxy-aware: balance polling rides the same effective proxy as this
+        // provider's inference traffic (client_for_provider).
+        let http = app.client_for_provider(p);
         for k in &p.keys {
             let usd = match fetch_one(&http, &p.base_url, &k.key).await {
                 Some((raw, cur)) => normalize(raw, cur, &rates),

@@ -76,6 +76,42 @@ pub struct ProviderInput {
     pub protocol: Option<String>,
     /// Whether this upstream exposes a pollable bill/credit-balance API (spec §2.2).
     pub has_bill_balance_api: Option<bool>,
+    /// Per-provider proxy override: `"inherit"` | `"direct"` | `"manual"`.
+    /// `None` (field omitted) = keep the current value (BUG-37: an older
+    /// console PUT must not silently reset it). Create ignores this field —
+    /// new providers inherit the global setting.
+    #[serde(default)]
+    pub proxy_mode: Option<String>,
+    /// Per-provider proxy URL. `None` = keep; `Some("")` = clear.
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+}
+
+/// Parse a provider proxy mode wire value (`"inherit"` | `"direct"` |
+/// `"manual"`); anything else is a 400.
+fn parse_provider_proxy_mode(s: &str) -> Result<crate::config::ProviderProxyMode, String> {
+    match s {
+        "inherit" => Ok(crate::config::ProviderProxyMode::Inherit),
+        "direct" => Ok(crate::config::ProviderProxyMode::Direct),
+        "manual" => Ok(crate::config::ProviderProxyMode::Manual),
+        other => Err(format!("unknown proxy mode `{other}` (use inherit/direct/manual)")),
+    }
+}
+
+/// Validate a provider-level (mode, url) final state: `manual` requires a
+/// valid URL; a non-empty URL must be valid whatever the mode.
+fn validate_provider_proxy(
+    mode: crate::config::ProviderProxyMode,
+    url: &str,
+) -> Result<(), String> {
+    let url = url.trim();
+    if !url.is_empty() {
+        crate::config::validate_proxy_url(url)?;
+    }
+    if mode == crate::config::ProviderProxyMode::Manual && url.is_empty() {
+        return Err("manual proxy mode requires a proxy url".into());
+    }
+    Ok(())
 }
 
 pub async fn create_provider(
@@ -100,6 +136,10 @@ pub async fn create_provider(
             output_price_table: Default::default(),
             rpm_limit: None,
             tpm_limit: None,
+            // New providers inherit the global proxy setting (proxy fields are
+            // edit-time only; the add flow never sets them).
+            proxy_mode: Default::default(),
+            proxy_url: String::new(),
         });
     });
     ok(cfg)
@@ -110,6 +150,27 @@ pub async fn update_provider(
     Path(id): Path<String>,
     Json(input): Json<ProviderInput>,
 ) -> Response {
+    // Proxy fields resolve to a final state BEFORE the write so a bad value
+    // rejects the whole PUT with a 400 (no partial write).
+    let cur = app.read_config();
+    let Some(cur_p) = cur.providers.iter().find(|p| p.id == id).cloned() else {
+        return err(StatusCode::NOT_FOUND, "provider not found");
+    };
+    let new_mode = match input.proxy_mode.as_deref() {
+        None => cur_p.proxy_mode,
+        Some(s) => match parse_provider_proxy_mode(s) {
+            Ok(m) => m,
+            Err(e) => return err(StatusCode::BAD_REQUEST, &e),
+        },
+    };
+    let new_url = match &input.proxy_url {
+        Some(u) => u.trim().to_string(),
+        None => cur_p.proxy_url.clone(),
+    };
+    if let Err(e) = validate_provider_proxy(new_mode, &new_url) {
+        return err(StatusCode::BAD_REQUEST, &e);
+    }
+    drop(cur);
     let mut found = false;
     let cfg = app.write_config(|c| {
         if let Some(p) = c.providers.iter_mut().find(|p| p.id == id) {
@@ -124,6 +185,8 @@ pub async fn update_provider(
             if let Some(v) = input.has_bill_balance_api {
                 p.has_bill_balance_api = v;
             }
+            p.proxy_mode = new_mode;
+            p.proxy_url = new_url;
             found = true;
         }
     });
@@ -508,7 +571,8 @@ pub async fn upstream_models(
     };
     // F3: first non-cooling, non-invalid key — not blindly keys[0].
     let key = app.first_usable_key(&provider).unwrap_or_default();
-    let req = crate::proxy::apply_upstream_auth(app.http.get(&url), &key, proto);
+    // Proxy-aware: the upstream model fetch rides this provider's effective proxy.
+    let req = crate::proxy::apply_upstream_auth(app.client_for_provider(&provider).get(&url), &key, proto);
     match req
         .timeout(std::time::Duration::from_secs(15))
         .send()
@@ -661,12 +725,42 @@ pub struct SettingsInput {
     /// Total upstream timeout.
     #[serde(default)]
     pub upstream_total_timeout_secs: Option<u64>,
+    /// Outbound proxy mode: `"auto"` | `"direct"` | `"manual"`. `None` =
+    /// keep the current value (BUG-37: an older console PUT must not reset it).
+    #[serde(default)]
+    pub proxy_mode: Option<String>,
+    /// Outbound proxy URL (for mode `manual`). `None` = keep; `Some("")` = clear.
+    #[serde(default)]
+    pub proxy_url: Option<String>,
 }
 
 pub async fn update_settings(
     State(app): State<std::sync::Arc<App>>,
     Json(input): Json<SettingsInput>,
 ) -> Response {
+    // Proxy fields resolve to a final state BEFORE the write so a bad value
+    // rejects the whole save with a 400 (no partial write).
+    let cur = app.read_config();
+    let new_mode = match input.proxy_mode.as_deref() {
+        None => cur.proxy_mode,
+        Some("auto") => crate::config::ProxyMode::Auto,
+        Some("direct") => crate::config::ProxyMode::Direct,
+        Some("manual") => crate::config::ProxyMode::Manual,
+        Some(other) => {
+            return err(
+                StatusCode::BAD_REQUEST,
+                &format!("unknown proxy mode `{other}` (use auto/direct/manual)"),
+            )
+        }
+    };
+    let new_url = match &input.proxy_url {
+        Some(u) => u.trim().to_string(),
+        None => cur.proxy_url.clone(),
+    };
+    if let Err(e) = crate::config::validate_proxy(new_mode, &new_url) {
+        return err(StatusCode::BAD_REQUEST, &e);
+    }
+    drop(cur);
     let cfg = app.write_config(|c| {
         c.default_cooldown_secs = input.default_cooldown_secs.max(1);
         if let Some(h) = input.max_hold_secs {
@@ -709,6 +803,8 @@ pub async fn update_settings(
         if let Some(v) = input.upstream_total_timeout_secs {
             c.upstream_total_timeout_secs = v.max(1);
         }
+        c.proxy_mode = new_mode;
+        c.proxy_url = new_url;
     });
     ok(cfg)
 }
@@ -783,6 +879,9 @@ pub async fn import_config(
             &"imported in memory but failed to persist gateway.json",
         );
     }
+    // The config was swapped outside write_config, so the proxy client cache
+    // must be rebuilt by hand (write_config normally does this on change).
+    app.rebuild_clients();
     ok(cfg)
 }
 
@@ -849,6 +948,81 @@ pub struct DryRunInput {
     pub provider: Option<String>,
     #[serde(default)]
     pub sorts: Option<Vec<crate::config::SortKey>>,
+}
+
+// ---------- proxy test (provider detail「测试连接」) ----------
+
+#[derive(serde::Deserialize)]
+pub struct ProxyTestInput {
+    pub provider_id: String,
+    /// Provider-level proxy mode DRAFT (`"inherit"` | `"direct"` | `"manual"`)
+    /// straight from the form — the test runs against what is on screen, not
+    /// what is saved, so a URL can be tried before committing it.
+    #[serde(default)]
+    pub proxy_mode: Option<String>,
+    /// Provider-level proxy URL draft. `None` = use the saved provider URL.
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+}
+
+/// POST /api/proxy/test — connectivity probe for a provider's proxy draft.
+/// GETs the provider's own `base_url` through the effective proxy (the draft
+/// mode/url over the SAVED global setting; loopback targets always direct),
+/// 10s timeout. ANY HTTP status (404/401 included — GETting a bare API root
+/// 404s all the time) means the path works; only a transport error or timeout
+/// means it doesn't. Builds a throwaway client: the saved config, the client
+/// cache and the connection pools are all untouched.
+pub async fn proxy_test(
+    State(app): State<std::sync::Arc<App>>,
+    Json(input): Json<ProxyTestInput>,
+) -> Response {
+    let cfg = app.read_config();
+    let Some(provider) = cfg.provider_by_id(&input.provider_id).cloned() else {
+        return err(StatusCode::NOT_FOUND, "provider not found");
+    };
+    let mode = match input.proxy_mode.as_deref() {
+        None => provider.proxy_mode,
+        Some(s) => match parse_provider_proxy_mode(s) {
+            Ok(m) => m,
+            Err(e) => return err(StatusCode::BAD_REQUEST, &e),
+        },
+    };
+    // URL draft: the form's value when sent, else the saved provider URL.
+    let url = match &input.proxy_url {
+        Some(u) => u.trim().to_string(),
+        None => provider.proxy_url.clone(),
+    };
+    if let Err(e) = validate_provider_proxy(mode, &url) {
+        return err(StatusCode::BAD_REQUEST, &e);
+    }
+    let decision = crate::config::effective_proxy(
+        cfg.proxy_mode,
+        &cfg.proxy_url,
+        Some(mode),
+        &url,
+        &provider.base_url,
+    );
+    let client =
+        crate::state::build_client(std::time::Duration::from_secs(10), &decision);
+    let target = provider.base_url.trim_end_matches('/').to_string();
+    let t0 = std::time::Instant::now();
+    match client
+        .get(&target)
+        .timeout(std::time::Duration::from_secs(10))
+        .send()
+        .await
+    {
+        Ok(r) => ok(serde_json::json!({
+            "ok": true,
+            "status": r.status().as_u16(),
+            "elapsed_ms": t0.elapsed().as_millis() as u64,
+        })),
+        Err(e) => ok(serde_json::json!({
+            "ok": false,
+            "error": e.to_string(),
+            "elapsed_ms": t0.elapsed().as_millis() as u64,
+        })),
+    }
 }
 
 // ---------- model groups ----------
@@ -1056,6 +1230,8 @@ pub async fn status(State(app): State<std::sync::Arc<App>>) -> Response {
                 "tpm_limit": p.tpm_limit,
                 "price_table": p.price_table,
                 "output_price_table": p.output_price_table,
+                "proxy_mode": p.proxy_mode,
+                "proxy_url": p.proxy_url,
                 "models": p.models,
                 "keys": keys,
                 "detected_metrics": {
@@ -1084,6 +1260,8 @@ pub async fn status(State(app): State<std::sync::Arc<App>>) -> Response {
         "hedge_header_deadline_secs": cfg.hedge_header_deadline_secs,
         "upstream_read_timeout_secs": cfg.upstream_read_timeout_secs,
         "upstream_total_timeout_secs": cfg.upstream_total_timeout_secs,
+        "proxy_mode": cfg.proxy_mode,
+        "proxy_url": cfg.proxy_url,
         "auth": cfg.auth,
         "api_port": api_port,
         "ui_port": ui_port,

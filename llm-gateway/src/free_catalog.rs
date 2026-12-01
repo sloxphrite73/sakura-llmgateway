@@ -152,7 +152,7 @@ pub async fn get_catalog(State(app): State<std::sync::Arc<crate::state::App>>) -
 /// validate it, and cache it for this session.
 pub async fn refresh_catalog(State(app): State<std::sync::Arc<crate::state::App>>) -> axum::response::Response {
     let resp = app
-        .http
+        .global_client()
         .get(REMOTE_CATALOG_URL)
         .header("User-Agent", "sakura-llmgateway")
         .send()

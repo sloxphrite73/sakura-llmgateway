@@ -24,6 +24,9 @@ export function adaptAll(
     tb: Infinity, bb: Infinity, rpm: 0, tpm: 0, resetAt: '', resetQuota: 0,
     rpmLimit: (p.rpm_limit != null) ? p.rpm_limit : null,
     tpmLimit: (p.tpm_limit != null) ? p.tpm_limit : null,
+    // per-provider proxy override (server default = inherit)
+    pmode: p.proxy_mode || 'inherit',
+    purl: p.proxy_url || '',
     // server-side detected metrics (live aggregate, or persisted after a restart
     // until new traffic overrides — see state.rs detected_metrics_for).
     detectedMetrics: p.detected_metrics || null,
