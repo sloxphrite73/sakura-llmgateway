@@ -2,33 +2,29 @@
 
 ## [v0.8.7-beta] — 2026-12-02
 
-网络代理（全局三态 + 每提供商覆盖，保存即热生效）与配置文件选址改 exe 旁优先；策略页砍掉 dry-run。
-
 ### 新增
 
-- **网络代理设置**（全局 + 每提供商两级）：
-  - 全局三态 `proxy_mode`：`auto`（默认 = 精确现状，跟随 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` 环境变量）/ `direct`（显式永直连）/ `manual`（`proxy_url` 覆盖一切，环境变量出局）；设置页可改，**保存即热生效**。
-  - 每提供商三态覆盖 `providers[].proxy_mode`：`inherit`（默认，跟随全局）/ `direct`（混合池国产直连）/ `manual`（自定义 URL，无视全局）；提供商详情可改，同样热生效。
-  - 代理地址支持 `http(s)://[user:pass@]host:port` 与 `socks5://`/`socks5h://`（h = 域名由代理解析；reqwest `socks` feature 为空 feature，零新依赖），凭据可内嵌。
-  - **环回硬规则**：base_url 为 localhost / 127.0.0.1 / ::1 的上游永远直连，任何模式任何覆盖都不例外（mock_upstream 与本机测试上游永不被代理误伤）。
-  - 提供商详情「测试连接」按钮：按**表单草稿值**经生效代理 GET 该提供商 base_url，10s 超时；任何 HTTP 状态码（含 404/401）= 连通，传输错误/超时 = 不通；结果内联显示（含耗时）。
-  - 作用范围：上游推理（含 ttft 每一发 fire）、count_tokens 透传、上游模型列表拉取、余额轮询走各提供商生效配置；GitHub 免费目录刷新走全局配置。
-  - 校验：`manual` 必须带合法 URL、任何非空 URL 必须合法（保存/导入时 400 拒绝；启动加载宽松降级为 auto/inherit 并告警——绝不拒绝启动）。
-  - 顺带修复：`upstream_read_timeout_secs` 原本改了不生效（客户端仅启动时构建一次）——随代理客户端重建机制一并真热生效。
-- **配置文件选址改为 exe 旁优先**：exe 旁 → 用户数据目录（`%LOCALAPPDATA%\sakura-llmgateway`，在此找到的原样迁移到 exe 旁、旧文件保留不删）→ 一次性 cwd 救援（仅当两处主位置均无可用配置）→ 都没有则在 exe 旁创建；之后只读写 exe 旁这一份。每位置先本体后同目录 `.bak` 自愈再下探；全部损坏时报 UNREADABLE 且不覆写任何文件（维持既有内存默认行为）。`--config` 显式路径与 Android/start.bat 启动方式不受影响。
+- `proxy_mode` 全局网络代理三态（`auto` 默认跟随环境变量 / `direct` / `manual`），设置页可改，保存即热生效。
+- 每提供商 `proxy_mode` 覆盖（`inherit` 默认 / `direct` / `manual` 自定义 `proxy_url`），提供商详情可改。
+- 代理地址支持 `http(s)://`（凭据可内嵌）与 `socks5(h)://`。
+- 环回上游（localhost / 127.0.0.1 / ::1）永远直连，不受任何代理设置影响。
+- 提供商详情「测试连接」按钮：按表单草稿 GET 一次 base_url，任何状态码即连通。
+- 配置文件选址改 exe 旁优先，用户数据目录找到的配置启动时原样迁移到 exe 旁（旧文件保留）。
+
+### 修复
+
+- `upstream_read_timeout_secs` 修改后不生效（客户端仅在启动时构建一次），改为随配置变化热生效。
 
 ### 变更
 
-- 策略页移除「演示 / dry-run」区与配套的 `POST /api/strategy/dry-run` 端点、`select_preview` 及相关类型/UI 状态（预设卡片保留，路由模式仍经 `gateway.json` 切换）——UI 移除后零调用即删（同 v0.8.6 移除手动策略编辑器与零调用函数的先例）。
+- 策略页移除「演示 / dry-run」区及 `/api/strategy/dry-run` 端点，预设卡片保留。
 
 ### 升级说明
 
-- 配置向后兼容，旧 `gateway.json` 可直接使用（代理字段缺省 = `auto`/`inherit`）。
-- 依赖环境变量代理的用户：默认「自动」态行为不变。注意 Windows「系统设置」里的代理本就不被读取（reqwest 只认环境变量），需要请改用「手动」。
-- 升级后首次启动：若 exe 旁无配置而用户数据目录（`%LOCALAPPDATA%`）有，会自动原样迁移到 exe 旁（含统计；旧文件保留）。此后配置、统计与日志都在 exe 旁。
-- 外部调用 `/api/strategy/dry-run` 的脚本需注意：该端点已移除。
-
-单元测试 123 项通过（新增 16 项：代理校验/环回判定/决策矩阵/配置往返/选址与迁移矩阵）。端到端冒烟：选址迁移横幅、假全局 manual 代理下环回提供商 200、测试端点 404=通、热重建后 200、双 400 校验。
+- 配置向后兼容，旧 `gateway.json` 可直接使用（代理字段缺省 = `auto` / `inherit`）。
+- 环境变量代理用户行为不变；Windows 系统设置里的代理本就不被读取。
+- 外部调用 `/api/strategy/dry-run` 的脚本需改用配置文件或控制台。
+- 单元测试 123 项通过。
 
 ## [v0.8.6-stable] — 2026-11-27
 
