@@ -21,12 +21,16 @@ use std::cmp::Ordering;
 // ---------------------------------------------------------------------------
 
 /// One candidate row (spec §2.1, impl-spec §3): the `(provider, model,
-/// api_key_id)` triple + group + cooldown-derived state + a metrics snapshot.
+/// api_key_id)` triple + cooldown-derived state + a metrics snapshot.
 ///
-/// `build_candidates` fills the *skeleton* fields (`provider_id` … `group_id`,
-/// `price`); `state.rs::select_strategy` fills the *runtime* fields
+/// `build_candidates` fills the *skeleton* fields (`provider_id` … `price`);
+/// `state.rs::select_strategy` fills the *runtime* fields
 /// (`valid`/`non_cooled`/`remaining_secs` + the metrics snapshot) from the
 /// pool, then `select_pure` sets `idx` (post-D1-rotation) and consumes it.
+///
+/// (`group_id` was carried for the removed dry-run surface; it had no reader
+/// left and was deleted in v0.8.7 — the D3 cursor key derives from the
+/// logical model directly in `build_candidates`.)
 #[derive(Debug, Clone)]
 pub struct Row {
     // --- skeleton (from config; constant for a request's lifetime) ---
@@ -34,9 +38,6 @@ pub struct Row {
     pub upstream_model: String,
     pub api_key_id: String,
     pub key_secret: String,
-    /// The logical model group id this row belongs to (spec §1). Set on build;
-    /// read by the dry-run surface + carried for diagnostics.
-    pub group_id: String,
     // --- runtime (filled by select_strategy from the pool) ---
     /// Not in the `invalid` (401/403-quarantine) map (spec §2.3).
     pub valid: bool,
@@ -267,8 +268,6 @@ pub fn build_candidates(cfg: &Config, client_model: &str) -> Result<CandidateSet
     };
 
     // Expand entries → per-key rows. A row = (provider, upstream_model, key).
-    // `group_id` carries the request's logical model (the candidate set's
-    // identity); selection never reads it, but the future dry-run/UI will.
     let mut rows: Vec<Row> = Vec::new();
     for (pid, upstream_model, price_key) in &entries {
         let provider = match cfg.provider_by_id(pid) {
@@ -291,7 +290,6 @@ pub fn build_candidates(cfg: &Config, client_model: &str) -> Result<CandidateSet
                 upstream_model: upstream_model.clone(),
                 api_key_id: k.id.clone(),
                 key_secret: k.key.clone(),
-                group_id: logical_model.clone(),
                 valid: true,
                 non_cooled: true,
                 remaining_secs: 0,
@@ -426,8 +424,7 @@ fn cmp_f64(a: f64, b: f64) -> Ordering {
 /// D1 rotate → assign `idx` → stable sort → walk to the first `valid +
 /// non-cooled` row (spec §3 ③④). Precondition: `rows` is non-empty (callers
 /// handle the empty case). Returns:
-/// - `routed_idx`: `Some(i)` where `rows[i]` is the routed row (it stays in the
-///   Vec — `select_pure` removes it; `select_preview` keeps it for display).
+/// - `routed_idx`: `Some(i)` where `rows[i]` is the routed row.
 /// - `cooling_min`: the soonest recovery among cooling valid rows (§6 Retry-After).
 /// - `any_valid`: whether any candidate is valid (distinguishes NoValid vs Empty).
 /// - `new_cursor`: `(cursor + 1) % n` only when a row was routed (cursor doesn't
@@ -479,6 +476,9 @@ fn sort_and_walk(
 /// `idx=0`, the first valid+non-cooled row is the cursor row itself — the
 /// round-robin next pick — and the cursor advances one, matching `pick_key`'s
 /// `counters = idx+1` for the all-healthy case.
+///
+/// (`select_preview`, the read-only twin kept for the dry-run surface, was
+/// removed in v0.8.7 together with the strategy page's demo section.)
 pub fn select_pure(rows: &mut Vec<Row>, sorts: &[SortKey], cursor: usize) -> (SelectResult, usize) {
     if rows.is_empty() {
         return (SelectResult::Empty, cursor);
@@ -495,32 +495,6 @@ pub fn select_pure(rows: &mut Vec<Row>, sorts: &[SortKey], cursor: usize) -> (Se
         }
     };
     (result, new_cursor)
-}
-
-/// Dry-run preview (impl-spec §8): sort + walk like `select_pure` but **without**
-/// removing the routed row or advancing the persisted cursor — returns the
-/// routed row's index so the caller can mark it in the candidate list it shows.
-/// The returned `SelectResult::Routed` carries a clone (the row stays in `rows`).
-pub fn select_preview(
-    rows: &mut Vec<Row>,
-    sorts: &[SortKey],
-    cursor: usize,
-) -> (SelectResult, Option<usize>, usize) {
-    if rows.is_empty() {
-        return (SelectResult::Empty, None, cursor);
-    }
-    let (routed_idx, cooling_min, any_valid, new_cursor) = sort_and_walk(rows, sorts, cursor);
-    let result = match routed_idx {
-        Some(i) => SelectResult::Routed(rows[i].clone()),
-        None => {
-            if any_valid {
-                SelectResult::AllCooling { retry_after: cooling_min }
-            } else {
-                SelectResult::NoValid
-            }
-        }
-    };
-    (result, routed_idx, new_cursor)
 }
 
 // ---------------------------------------------------------------------------
@@ -584,7 +558,6 @@ mod tests {
             upstream_model: "m".into(),
             api_key_id: id.into(),
             key_secret: String::new(),
-            group_id: "m".into(),
             valid,
             non_cooled,
             remaining_secs: remaining,

@@ -252,8 +252,9 @@ fn ceil_secs(d: Duration) -> u64 {
 /// `non_cooled` / `remaining_secs`, spec §2.3) + the metrics snapshot
 /// (`success_rate`/`rpm`/`tpm`/`avg_tftt`/`tps`/`token_balance`/`bill_balance`,
 /// spec §2.2) — from the pool. Prunes expired cooldowns first. Called under the
-/// caller's held pool lock by `select_strategy` (hot path) and `strategy_dry_run`
-/// (preview), so the two never diverge on what "cooling" means.
+/// caller's held pool lock by `select_strategy` (hot path) and `ttft_snapshot`
+/// (the hedge walker's per-round table), so both never diverge on what
+/// "cooling" means.
 fn fill_rows(
     pool: &mut PoolRuntime,
     rows: &mut [crate::strategy::Row],
@@ -435,7 +436,6 @@ mod tests {
             upstream_model: "m".into(),
             api_key_id: key_id.into(),
             key_secret: String::new(),
-            group_id: "m".into(),
             valid: true,
             non_cooled: true,
             remaining_secs: 0,
@@ -1520,79 +1520,9 @@ impl App {
         *pool.requests.entry(key_id.to_string()).or_insert(0) += 1;
     }
 
-    /// Dry-run preview (impl-spec §8): the same fill + sort + walk as
-    /// `select_strategy`, but read-only — it does **not** advance the persisted
-    /// cursor or bump the RPM window. Returns the §6 terminal + the full sorted
-    /// candidate list (the would-be-routed row marked) so the UI strategy board
-    /// (prototype `computeRoute()` + `resultBanner`) can show what the selector
-    /// *would* route. Never exposes `key_secret` (the secret never leaves the
-    /// process; only `api_key_id` is reported).
-    pub fn strategy_dry_run(
-        &self,
-        set: &crate::strategy::CandidateSet,
-        sorts: &[crate::config::SortKey],
-    ) -> serde_json::Value {
-        let mut rows = set.rows.clone();
-        let now = Instant::now();
-        let mut pool = self.pool.lock().unwrap();
-        fill_rows(&mut pool, &mut rows, now);
-        let cursor = *pool.strategy_cursors.entry(set.cursor_key.clone()).or_insert(0);
-        drop(pool);
-        let (result, routed_idx, _new_cursor) =
-            crate::strategy::select_preview(&mut rows, sorts, cursor);
-        let (result_type, retry_after) = match &result {
-            crate::strategy::SelectResult::Routed(_) => ("routed", None),
-            crate::strategy::SelectResult::AllCooling { retry_after } => {
-                ("all_cooling", *retry_after)
-            }
-            crate::strategy::SelectResult::NoValid => ("no_valid", None),
-            crate::strategy::SelectResult::Empty => ("empty", None),
-        };
-        let routed_summary = match &result {
-            crate::strategy::SelectResult::Routed(r) => Some(serde_json::json!({
-                "provider_id": r.provider_id,
-                "upstream_model": r.upstream_model,
-                "api_key_id": r.api_key_id,
-                "group_id": r.group_id,
-            })),
-            _ => None,
-        };
-        let candidates: Vec<serde_json::Value> = rows
-            .iter()
-            .enumerate()
-            .map(|(i, r)| {
-                serde_json::json!({
-                    "provider_id": r.provider_id,
-                    "upstream_model": r.upstream_model,
-                    "api_key_id": r.api_key_id,
-                    "group_id": r.group_id,
-                    "valid": r.valid,
-                    "non_cooled": r.non_cooled,
-                    "remaining_secs": r.remaining_secs,
-                    "success_rate": r.success_rate,
-                    "rpm": r.rpm,
-                    "tpm": r.tpm,
-                    "avg_tftt_ms": r.avg_tftt_ms,
-                    "tps": r.tps,
-                    "token_balance": r.token_balance,
-                    "bill_balance": r.bill_balance,
-                    "price": r.price,
-                    "idx": r.idx,
-                    "capacity_rpm": r.capacity_rpm,
-                    "capacity_tpm": r.capacity_tpm,
-                    "availability": r.availability,
-                    "routed": routed_idx == Some(i),
-                })
-            })
-            .collect();
-        serde_json::json!({
-            "result": result_type,
-            "retry_after": retry_after,
-            "routed": routed_summary,
-            "candidates": candidates,
-            "cursor": cursor,
-        })
-    }
+    /// Dry-run preview was removed together with the strategy page's demo
+    /// section (v0.8.7): the read-only `select_preview` twin and the
+    /// `/api/strategy/dry-run` endpoint had no callers left.
 
     pub fn clear_error(&self, key_id: &str) {
         self.pool.lock().unwrap().last_error.remove(key_id);

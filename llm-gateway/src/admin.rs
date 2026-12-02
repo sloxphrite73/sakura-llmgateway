@@ -910,44 +910,10 @@ pub async fn import_legacy_config(
 /// GET /api/strategy — the current routing strategy (filter toggles + sort
 /// stack). The UI loads it on refresh. (The PUT write side was removed together
 /// with the manual strategy editors; change the strategy via gateway.json or a
-/// config import.)
+/// config import. The /api/strategy/dry-run preview was removed together with
+/// the strategy page's demo section.)
 pub async fn get_strategy(State(app): State<std::sync::Arc<App>>) -> Response {
     ok(app.read_config().strategy)
-}
-
-/// POST /api/strategy/dry-run — simulate the selector for a model without
-/// routing or advancing the cursor (impl-spec §8). `{model, provider?, sorts?}`
-/// → `{result, retry_after, routed, candidates, cursor}`. `provider` qualifies a
-/// bare model as `provider/model` (both-ON preview); `sorts` overrides the
-/// configured stack to explore "what if" orderings. Never exposes `key_secret`.
-pub async fn strategy_dry_run(
-    State(app): State<std::sync::Arc<App>>,
-    Json(input): Json<DryRunInput>,
-) -> Response {
-    let cfg = app.read_config();
-    // Compose the model string: a given `provider` + a bare model → "provider/model".
-    let model = match (&input.provider, input.model.split_once('/')) {
-        (Some(p), None) => format!("{p}/{}", input.model),
-        _ => input.model.clone(),
-    };
-    let set = match crate::strategy::build_candidates(&cfg, &model) {
-        Ok(s) => s,
-        Err(e) => return err(StatusCode::NOT_FOUND, &e),
-    };
-    let sorts = input.sorts.unwrap_or_else(|| cfg.strategy.sort.clone());
-    if sorts.len() > 3 {
-        return err(StatusCode::BAD_REQUEST, "sorts may have at most 3 keys");
-    }
-    ok(app.strategy_dry_run(&set, &sorts))
-}
-
-#[derive(serde::Deserialize)]
-pub struct DryRunInput {
-    pub model: String,
-    #[serde(default)]
-    pub provider: Option<String>,
-    #[serde(default)]
-    pub sorts: Option<Vec<crate::config::SortKey>>,
 }
 
 // ---------- proxy test (provider detail「测试连接」) ----------

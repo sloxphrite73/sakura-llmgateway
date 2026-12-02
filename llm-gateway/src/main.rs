@@ -371,7 +371,6 @@ async fn main() {
         )
         .route("/api/settings", put(admin::update_settings))
         .route("/api/strategy", get(admin::get_strategy))
-        .route("/api/strategy/dry-run", post(admin::strategy_dry_run))
         .route("/api/proxy/test", post(admin::proxy_test))
         .route(
             "/api/model-groups",

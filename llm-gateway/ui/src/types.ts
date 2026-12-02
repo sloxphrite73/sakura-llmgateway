@@ -114,25 +114,6 @@ export interface CatalogEntry {
   note?: string;
 }
 
-export interface DryRunCandidate {
-  routed: boolean;
-  api_key_id: string;
-  provider_id: string;
-  upstream_model: string;
-  valid: boolean;
-  non_cooled: boolean;
-  remaining_secs?: number;
-  price?: number;
-  tps?: number;
-  success_rate?: number;
-  availability?: number;
-}
-export interface DryRunResult {
-  result: string; // 'routed' | 'all_cooling' | 'no_valid' | ...
-  retry_after?: number | null;
-  candidates?: DryRunCandidate[];
-}
-
 /* ============ adapted UI shapes (the old prototype's mock shapes) ============ */
 
 export interface UiProvider {
@@ -167,16 +148,3 @@ export interface UiKey {
 }
 
 export interface UiGroup { name: string; members: { prov: string; model: string }[]; }
-
-/** computeRoute() shape kept from the prototype. */
-export interface RouteCandidate {
-  routed: boolean; kid: string; prov: string; model: string;
-  valid: boolean; cool: boolean; cd: number;
-  price: number; tps: number; sr: number; avail: number;
-}
-export interface RouteResult {
-  state: 'routed' | '429-retry' | '429-novalid' | '429-empty';
-  winner: RouteCandidate | null;
-  cand: RouteCandidate[];
-  retry?: number | null;
-}

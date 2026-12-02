@@ -201,9 +201,6 @@ import one):
   point, on paid upstreams it burns real money.
 - **Classic (`classic`)** — the sequential filter + sort-stack + cursor walk
   (see §4.2).
-- **Dry-run preview** — pick a model (+ optional provider) and run a simulated
-  route (classic semantics): it shows the routed key and the full candidate
-  list with each key's valid/cooling/remaining state and metrics.
 
 ### API Key page
 
@@ -573,7 +570,6 @@ All on `http://127.0.0.1:8001`:
 | `PUT/DELETE /api/providers/{id}` | Update / delete a provider |
 | `POST /api/providers/{id}/keys` · `DELETE /api/providers/{id}/keys/{key_id}` · `PUT /api/providers/{id}/keys/{key_id}` | Add / remove keys / update a key's metric seeds |
 | `PUT /api/providers/{id}/rate-limits` | Set provider RPM/TPM limits (`{rpm_limit, tpm_limit}`, null = clear) |
-| `POST /api/strategy/dry-run` | Preview routing for a model (routed key + candidates) |
 | `POST /api/proxy/test` | Probe a provider's proxy draft (GET its base_url; any status = reachable) |
 | `DELETE /api/keys/{key_id}/cooldown` | Clear a key's cooldown **or** invalid quarantine |
 | `POST /api/providers/{id}/models` · `DELETE .../models/{model_id}` · `PUT .../models/{model_id}` | Add / remove / toggle a managed model |

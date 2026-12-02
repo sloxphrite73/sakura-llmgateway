@@ -13,7 +13,7 @@ import { applyTheme, DEFAULT_THEME_ID, type ThemeMeta } from './theme';
 import { toast } from './toast';
 import { t } from './i18n';
 import type {
-  CatalogEntry, DryRunResult, ModelGroup, RouteResult, Stats, Status, Strategy,
+  CatalogEntry, ModelGroup, Stats, Status, Strategy,
 } from './types';
 
 export type TabId = 'stats' | 'providers' | 'models' | 'strategy' | 'apikeys' | 'settings';
@@ -38,9 +38,6 @@ export interface UiState {
   editingModel: number | null;
   groupEdit: GroupEdit | null;
   keyFilter: string;
-  reqModel: string;
-  reqProv: string;
-  sorts: string[];
   addState: AddState;
   addDraft: AddDraft | null;
   akEdit: string | null;
@@ -55,7 +52,6 @@ export interface DataState {
   catalog: CatalogEntry[];
   strategy: Strategy | null;
   modelGroups: ModelGroup[];
-  res: RouteResult | null;
   /** available themes from /api/themes + the selected theme id */
   themes: ThemeMeta[];
   themeId: string;
@@ -77,7 +73,7 @@ function reducer(s: AppState, a: Action): AppState {
 /* ============ UI state persistence (survive Android rotation reloads) ============ */
 const UI_STATE_KEYS = [
   'tab', 'addState', 'editingModel', 'groupEdit', 'keyFilter',
-  'modelFilter', 'modelTab', 'reqModel', 'reqProv',
+  'modelFilter', 'modelTab',
 ] as const;
 
 function saveUiState(ui: UiState): void {
@@ -115,9 +111,6 @@ function initialState(): AppState {
       editingModel: null,
       groupEdit: null,
       keyFilter: 'all',
-      reqModel: '',
-      reqProv: '',
-      sorts: ['', '', ''],
       addState: null,
       addDraft: null,
       akEdit: null,
@@ -128,7 +121,7 @@ function initialState(): AppState {
     },
     data: {
       status: null, stats: null, catalog: [], strategy: null,
-      modelGroups: [], res: null, themes: [], themeId: DEFAULT_THEME_ID, now: Date.now(),
+      modelGroups: [], themes: [], themeId: DEFAULT_THEME_ID, now: Date.now(),
     },
   };
 }
@@ -146,7 +139,6 @@ export interface Controller {
   pname: (id: string) => string;
   refresh: () => Promise<void>;
   refreshAkStatus: () => Promise<void>;
-  runDryRun: (override?: { model?: string; prov?: string; sorts?: string[] }) => Promise<void>;
   findRealKey: (keyId: string) => Promise<string | null>;
   refreshModelGroups: () => Promise<void>;
   /** Switch console theme: persist to gateway settings + apply immediately. */
@@ -187,42 +179,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [],
   );
 
-  /* ---------- dry-run (computeRoute replacement) ---------- */
-  const runDryRun = useCallback(async (override?: { model?: string; prov?: string; sorts?: string[] }) => {
-    const { ui } = stateRef.current;
-    const model = override && override.model !== undefined ? override.model : ui.reqModel;
-    const prov = override && override.prov !== undefined ? override.prov : ui.reqProv;
-    const sorts = override && override.sorts ? override.sorts : ui.sorts;
-    if (!model) return;
-    try {
-      const d = await api<DryRunResult>('POST', '/api/strategy/dry-run', {
-        model,
-        provider: prov || undefined,
-        sorts: sorts.filter(Boolean),
-      });
-      const cand = (d.candidates || []).map(k => ({
-        routed: k.routed,
-        kid: k.api_key_id, prov: k.provider_id, model: k.upstream_model,
-        valid: k.valid, cool: !k.non_cooled, cd: k.remaining_secs || 0,
-        price: k.price || 0, tps: k.tps || 0, sr: k.success_rate || 0,
-        avail: k.availability != null ? k.availability : 1,
-      }));
-      let winner = null;
-      for (const k of cand) if (k.routed) winner = k;
-      let state2: RouteResult['state']; let retry: number | null | undefined;
-      if (d.result === 'routed') state2 = 'routed';
-      else if (d.result === 'all_cooling') { state2 = '429-retry'; retry = d.retry_after; }
-      else if (d.result === 'no_valid') state2 = '429-novalid';
-      else state2 = '429-empty';
-      dispatch({ type: 'data', patch: { res: { state: state2, winner, cand, retry } } });
-    } catch (e) {
-      dispatch({ type: 'data', patch: { res: null } });
-      console.error('runDryRun', e);
-    }
-  }, []);
-  const runDryRunRef = useRef(runDryRun);
-  runDryRunRef.current = runDryRun;
-
   /* ---------- full refresh ---------- */
   const refresh = useCallback(async () => {
     try {
@@ -243,22 +199,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       dispatch({
         type: 'data',
         patch: { status, stats, catalog: (cat && cat.providers) || [], strategy, modelGroups, themes, themeId },
-      });
-      // mirror the saved strategy into the UI state (edits PUT immediately)
-      const u = stateRef.current.ui;
-      const patch: Partial<UiState> = {
-        sorts: [strategy.sort[0] || '', strategy.sort[1] || '', strategy.sort[2] || ''],
-      };
-      const d2 = adaptAll(status, stats, modelGroups);
-      if (!u.reqModel && d2.models.length) patch.reqModel = d2.models[0].id;
-      if (!u.reqProv && d2.providers.length) patch.reqProv = d2.providers[0].id;
-      dispatch({ type: 'ui', patch });
-      // stateRef only updates after render — pass the freshly chosen values
-      // explicitly so the very first dry-run isn't skipped (empty reqModel).
-      await runDryRunRef.current({
-        model: patch.reqModel !== undefined ? patch.reqModel : u.reqModel,
-        prov: patch.reqProv !== undefined ? patch.reqProv : u.reqProv,
-        sorts: patch.sorts,
       });
     } catch (e) { /* transient; next tick retries */ }
   }, []);
@@ -394,7 +334,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const controller: Controller = {
     state, derived, dispatch, ui, setData, setTab, setLocalProv, setModelTab, setLang,
-    pname, refresh, refreshAkStatus, runDryRun, findRealKey, refreshModelGroups,
+    pname, refresh, refreshAkStatus, findRealKey, refreshModelGroups,
     setTheme,
   };
   return <Ctx.Provider value={controller}>{children}</Ctx.Provider>;
