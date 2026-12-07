@@ -1911,6 +1911,12 @@ struct MetricsStream<S> {
     /// the log can tell "upstream queued before headers" from "upstream accepted
     /// then stalled the body".
     tftt_ms: u64,
+    /// Time of the LAST token-bearing delta (reasoning/content/tool-args, any
+    /// protocol; 0 = none arrived). With this the [req] line can tell an
+    /// invisible-token tail (tlast ≈ total: the model was still emitting
+    /// reasoning/arguments the UI doesn't render) from a real post-token hang
+    /// (total ≫ tlast: nothing arrived for seconds after the last token).
+    last_tok_ms: u64,
     /// Last ~600 bytes we forwarded, for diagnosing client disconnects.
     tail: String,
     /// Assistant text seen so far (content + reasoning + tool args), for the
@@ -1940,6 +1946,7 @@ where
             bytes: 0,
             recorded: false,
             tftt_ms: 0,
+            last_tok_ms: 0,
             tail: String::new(),
             text: String::new(),
             proto,
@@ -1988,6 +1995,11 @@ where
                         this.app.record_tftt(&this.key_id, ms);
                         this.app.record_model_tftt(&this.model, ms);
                     }
+                    // tlast = the LAST generated token (reasoning, content, or
+                    // tool arguments) — the end-of-stream gap diagnostic.
+                    if lines_have_token(&lines, this.proto) {
+                        this.last_tok_ms = this.start.elapsed().as_millis() as u64;
+                    }
                     let (ui, uo) = scan_usage_lines(&lines, this.proto);
                     if ui.is_some() {
                         this.usage_in = ui;
@@ -2031,11 +2043,12 @@ where
                     }
                     this.recorded = true;
                     crate::rlog!(
-                        "[req] model={} key={} ttfb={}ms tftt={}ms total={}ms bytes={} tokens={} (upstream usage)",
+                        "[req] model={} key={} ttfb={}ms tftt={}ms tlast={}ms total={}ms bytes={} tokens={} (upstream usage)",
                         this.model,
                         crate::state::mask_key(&this.key_id),
                         this.ttfb_ms,
                         this.tftt_ms,
+                        this.last_tok_ms,
                         total_ms,
                         this.bytes,
                         total
@@ -2053,11 +2066,12 @@ where
                             / this.start.elapsed().as_secs_f32().max(0.001));
                     }
                     crate::rlog!(
-                        "[req] model={} key={} ttfb={}ms tftt={}ms total={}ms bytes={} tokens={} (counted locally: in~{} out~{})",
+                        "[req] model={} key={} ttfb={}ms tftt={}ms tlast={}ms total={}ms bytes={} tokens={} (counted locally: in~{} out~{})",
                         this.model,
                         crate::state::mask_key(&this.key_id),
                         this.ttfb_ms,
                         this.tftt_ms,
+                        this.last_tok_ms,
                         total_ms,
                         this.bytes,
                         total,
@@ -2115,10 +2129,11 @@ impl<S> Drop for MetricsStream<S> {
             .rev()
             .collect();
         crate::rlog!(
-            "[req] model={} key={} ttfb={}ms closed after {}ms ({} bytes) tokens={} ({}) tail={:?}",
+            "[req] model={} key={} ttfb={}ms tlast={}ms closed after {}ms ({} bytes) tokens={} ({}) tail={:?}",
             self.model,
             crate::state::mask_key(&self.key_id),
             self.ttfb_ms,
+            self.last_tok_ms,
             self.start.elapsed().as_millis(),
             self.bytes,
             total,
@@ -2327,6 +2342,7 @@ mod tests {
             bytes: 17329,
             recorded: false,
             tftt_ms: 0,
+            last_tok_ms: 0,
             tail: String::new(),
             text: "some streamed text".into(),
             proto: Protocol::OpenAi,

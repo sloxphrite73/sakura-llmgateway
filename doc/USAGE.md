@@ -154,10 +154,13 @@ Stepfun, iFlyTek Spark, Tencent Hunyuan, ModelScope, Infermatic:
 Each provider card manages one upstream:
 
 - **Edit / delete** the provider (name + base URL).
-- **Models** — the managed model catalog (see section 4). Per-model: enable/disable,
-  context length, input/output price, `supports_images` toggle, one-click import
-  from upstream `/v1/models`.
-- **Aliases** — short names mapped to upstream model names (see section 5).
+- **Models** — the managed model catalog (see section 6). The cards show
+  context length, input/output price and aliases read-only, plus two
+  immediate-effect toggles: **enable/disable** and **image input** (left of
+  it); one-click import from upstream `/v1/models`; a search box filters the
+  list by model id or alias (case-insensitive, on top of the provider chips).
+  Context length, prices and aliases are edited in `gateway.json` (the
+  detail/edit page was removed, same as the strategy editors).
 - **Rate limits** — optional manual RPM/TPM cap (null = auto, shows live aggregate).
 - **Network proxy (per-provider override)** — `Follow global` (default, whatever
   the settings page says) / `Direct` (this provider never goes through a proxy —
@@ -406,7 +409,11 @@ models. Each entry is `{ id, enabled }`:
 - **Add manually** — type the upstream model id (e.g. `gpt-4o`).
 - **Fetch from upstream** — pulls the provider's live `/v1/models`, shows a
   checkbox list (already-added models are unchecked), select and import.
-- **Enable/disable** a model without deleting it (e.g. quota exhausted).
+- **Enable/disable** a model without deleting it (e.g. quota exhausted) — a
+  card toggle; **image input** (`supports_images`) is a card toggle too
+  (left of the enable switch). A search box filters cards by model id or
+  alias. Context length and prices display read-only on the card; editing
+  them (and aliases) goes through `gateway.json`.
 - **Allowlist mode** (仅允许列表内模型, default off):
   - off + empty list → unmanaged, every model passes through (backward
     compatible);
@@ -575,5 +582,4 @@ All on `http://127.0.0.1:8001`:
 | `POST /api/providers/{id}/models` · `DELETE .../models/{model_id}` · `PUT .../models/{model_id}` | Add / remove / toggle a managed model |
 | `GET /api/providers/{id}/upstream-models` | Fetch the provider's live `/v1/models` |
 | `POST /api/providers/{id}/models/import` | Bulk import `{ "models": ["a", "b"] }` |
-| `POST /api/providers/{id}/aliases` · `DELETE .../aliases/{alias}` | Set / delete an alias |
 | `PUT /api/settings` | Update global settings |

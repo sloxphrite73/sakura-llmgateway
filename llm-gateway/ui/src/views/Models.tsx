@@ -1,10 +1,12 @@
-/* Models view — info list / edit / model-group editor.
-   Port of renderModels() / renderModelList() / renderModelEdit() /
-   renderModelGroups() / renderGroupEditor(). */
+/* Models view — info list / model-group editor.
+   The model detail/edit page was removed (v0.8.7-beta2): context length,
+   prices and aliases are gateway.json territory now (same as the strategy
+   editors); the cards keep their read-only display plus the enable and
+   image-input toggles, and the search box filters the list by model id or
+   alias on top of the provider chips. */
 
 import React, { useRef, useState } from 'react';
 import { api } from '../api';
-import { Icon } from '../components/Icon';
 import { t, tp } from '../i18n';
 import { toast } from '../toast';
 import { useApp, type GroupEdit } from '../store';
@@ -15,18 +17,15 @@ export function ModelsView() {
   return (
     <>
       <h2 className="board-title">{t('模型')}</h2>
-      <div className="board-note">{t('模型信息：所有模型条目大列表，点一条进编辑页 · 模型组：跨提供商同模型编组')}</div>
+      <div className="board-note">{t('模型信息：所有模型条目大列表 · 模型组：跨提供商同模型编组')}</div>
       <div className="subtabs">
         <button className={state.ui.modelTab === 'info' ? 'active' : ''} onClick={() => setModelTab('info')}>{t('模型信息')}</button>
         <button className={state.ui.modelTab === 'groups' ? 'active' : ''} onClick={() => setModelTab('groups')}>{t('模型组管理')}</button>
       </div>
       {/* #model-pane wrapper is load-bearing: .mf-row's own margin shorthand
-          overrides `.main > *` centering, so list/grid must live one level down
-          (same DOM shape as the original renderModels → renderModelList). */}
+          overrides `.main > *` centering, so list/grid must live one level down. */}
       <div id="model-pane">
-        {state.ui.editingModel != null
-          ? <ModelEdit />
-          : state.ui.modelTab === 'info' ? <ModelList /> : <ModelGroups />}
+        {state.ui.modelTab === 'info' ? <ModelList /> : <ModelGroups />}
       </div>
     </>
   );
@@ -44,7 +43,13 @@ async function toggleModelImg(mo: UiModel, refresh: () => Promise<void>) {
 function ModelList() {
   const { state, derived, ui, refresh } = useApp();
   const { models, providers } = derived;
-  const list = state.ui.modelFilter === 'all' ? models : models.filter(mo => mo.prov === state.ui.modelFilter);
+  // Provider chips first, then the search box on top of that (model id or
+  // alias, case-insensitive substring). Empty box = no extra filter.
+  const q = state.ui.modelSearch.trim().toLowerCase();
+  const byProv = state.ui.modelFilter === 'all' ? models : models.filter(mo => mo.prov === state.ui.modelFilter);
+  const list = q
+    ? byProv.filter(mo => mo.id.toLowerCase().includes(q) || mo.alias.some(a => a.toLowerCase().includes(q)))
+    : byProv;
   const fchips: [string, string][] = [['all', t('全部')], ...providers.map(p => [p.id, p.name.split(' ')[0]] as [string, string])];
   const [fetching, setFetching] = useState(false);
   const provSelRef = useRef<HTMLSelectElement>(null);
@@ -75,14 +80,23 @@ function ModelList() {
 
   return (
     <>
-      <div className="chips" style={{ marginBottom: '1rem' }}>
-        {fchips.map(fc => (
-          <span
-            key={fc[0]}
-            className={'chip' + (state.ui.modelFilter === fc[0] ? ' active' : '')}
-            onClick={() => ui({ modelFilter: fc[0] })}
-          >{fc[1]}</span>
-        ))}
+      <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap', marginBottom: '1rem' }}>
+        <div className="chips" style={{ marginBottom: 0 }}>
+          {fchips.map(fc => (
+            <span
+              key={fc[0]}
+              className={'chip' + (state.ui.modelFilter === fc[0] ? ' active' : '')}
+              onClick={() => ui({ modelFilter: fc[0] })}
+            >{fc[1]}</span>
+          ))}
+        </div>
+        <input
+          style={{ maxWidth: '11rem' }}
+          aria-label={t('搜索模型 / 别名')}
+          placeholder={t('搜索模型 / 别名')}
+          value={state.ui.modelSearch}
+          onChange={e => ui({ modelSearch: e.target.value })}
+        />
       </div>
       <div className="mf-row">
         <div className="mf-left">
@@ -99,159 +113,39 @@ function ModelList() {
         <button onClick={fetchUpstreamModels} disabled={fetching}>{fetching ? t('拉取中…') : t('从上游获取模型')}</button>
       </div>
       <div className="mc-grid">
-        {list.map(mo => {
-          const idx = models.indexOf(mo);
-          return (
-            <div key={mo.prov + ':' + mo.id} className={'mc' + (mo.on ? '' : ' disabled')} onClick={() => ui({ editingModel: idx })}>
-              <div className="mc-top">
-                <div>
-                  <div className="mc-name">{mo.id}</div>
-                  <div className="mc-prov">
-                    {derived.providers.find(p => p.id === mo.prov)?.name || mo.prov}
-                    {mo.alias.length ? ` · ↔ ${mo.alias.join(', ')}` : ''}
-                  </div>
+        {list.map(mo => (
+          <div key={mo.prov + ':' + mo.id} className={'mc' + (mo.on ? '' : ' disabled')}>
+            <div className="mc-top">
+              <div>
+                <div className="mc-name">{mo.id}</div>
+                <div className="mc-prov">
+                  {derived.providers.find(p => p.id === mo.prov)?.name || mo.prov}
+                  {mo.alias.length ? ` · ↔ ${mo.alias.join(', ')}` : ''}
                 </div>
-                <span
-                  className={'mc-sw' + (mo.on ? ' on' : '')}
-                  onClick={e => { e.stopPropagation(); toggleModelOn(mo, refresh); }}
-                  title={t('启用/禁用')}
-                >
+              </div>
+              {/* image-input toggle (left) + enable toggle, same switch style;
+                  both PUT immediately, no save button */}
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
+                <span className={'mc-sw' + (mo.img ? ' on' : '')} onClick={() => toggleModelImg(mo, refresh)} title={t('图片输入')}>
+                  <span className="track"></span><span className="slabel">{mo.img ? t('是') : t('否')}</span>
+                </span>
+                <span className={'mc-sw' + (mo.on ? ' on' : '')} onClick={() => toggleModelOn(mo, refresh)} title={t('启用/禁用')}>
                   <span className="track"></span><span className="slabel">{mo.on ? t('启用') : t('禁用')}</span>
                 </span>
-              </div>
-              <div className="mc-meta">
-                <span>{t('上下文')} <b>{(mo.ctx / 1000).toFixed(0)}k</b></span>
-                <span>{t('输入')} <b>¥{mo.pIn}</b></span>
-                <span>{t('输出')} <b>¥{mo.pOut}</b></span>
-              </div>
-              <div className="mc-hover">
-                <span>avgTPS <b>{mo.tps ? mo.tps.toFixed(1) : '-'}</b></span>
-                <span>avgTFTT <b>{mo.tftt ? mo.tftt + 'ms' : '-'}</b></span>
-              </div>
-              <span className="mc-arrow">→</span>
+              </span>
             </div>
-          );
-        })}
+            <div className="mc-meta">
+              <span>{t('上下文')} <b>{(mo.ctx / 1000).toFixed(0)}k</b></span>
+              <span>{t('输入')} <b>¥{mo.pIn}</b></span>
+              <span>{t('输出')} <b>¥{mo.pOut}</b></span>
+            </div>
+            <div className="mc-hover">
+              <span>avgTPS <b>{mo.tps ? mo.tps.toFixed(1) : '-'}</b></span>
+              <span>avgTFTT <b>{mo.tftt ? mo.tftt + 'ms' : '-'}</b></span>
+            </div>
+          </div>
+        ))}
         {list.length === 0 && <div className="empty">{t('无')}</div>}
-      </div>
-    </>
-  );
-}
-
-function ModelEdit() {
-  const { state, derived, ui, refresh } = useApp();
-  const { models, keys } = derived;
-  const idx = state.ui.editingModel;
-  const mo = idx != null ? models[idx] : undefined;
-  const ctxRef = useRef<HTMLInputElement>(null);
-  const priceRef = useRef<HTMLInputElement>(null);
-  const poutRef = useRef<HTMLInputElement>(null);
-  const aliasRef = useRef<HTMLInputElement>(null);
-  if (!mo) return null;
-  const i = idx as number;
-
-  const addAlias = async () => {
-    const inp = aliasRef.current;
-    if (!inp) return;
-    const a = inp.value.trim();
-    if (!a) return;
-    try {
-      await api('POST', '/api/providers/' + mo.prov + '/aliases', { alias: a, model: mo.id });
-      inp.value = '';
-      await refresh();
-    } catch (e) { console.error('addModelAlias', e); toast(t('失败: ') + (e as Error).message); }
-  };
-  const delAlias = async (alias: string) => {
-    try { await api('DELETE', '/api/providers/' + mo.prov + '/aliases/' + encodeURIComponent(alias)); await refresh(); }
-    catch (e) { console.error('delModelAlias', e); toast(t('失败: ') + (e as Error).message); }
-  };
-  const save = async () => {
-    const v = priceRef.current ? parseFloat(priceRef.current.value) : NaN;
-    const price = isNaN(v) ? 0 : v;
-    const ov = poutRef.current ? parseFloat(poutRef.current.value) : NaN;
-    const outPrice = isNaN(ov) ? 0 : ov;
-    const kv = ctxRef.current ? parseFloat(ctxRef.current.value) : NaN;
-    // UI holds K units → ×1000 to tokens; 0/empty = clear (None).
-    const ctxTokens = (!isNaN(kv) && kv > 0) ? Math.round(kv * 1000) : null;
-    // build the full price tables (existing entries + this model) and PUT both
-    const p = ((state.data.status && state.data.status.providers) || []).find(x => x.id === mo.prov);
-    const table = Object.assign({}, (p && p.price_table) || {});
-    table[mo.id] = price;
-    const outTable = Object.assign({}, (p && p.output_price_table) || {});
-    outTable[mo.id] = outPrice;
-    try {
-      await api('PUT', '/api/providers/' + mo.prov + '/price-table', { table, output_table: outTable });
-      await api('PUT', '/api/providers/' + mo.prov + '/models/' + encodeURIComponent(mo.id) + '/context-length', { context_length: ctxTokens });
-      await refresh();
-      toast(t('已保存'));
-    } catch (e) { console.error('saveModelEdit', e); toast(t('失败: ') + (e as Error).message); }
-  };
-
-  return (
-    <>
-      <div className="edit-head">
-        <button className="ghost" onClick={() => ui({ editingModel: null })}>{t('← 返回')}</button>
-      </div>
-      <div className="edit-card">
-        <div className="edit-name">{mo.id}</div>
-        <div className="edit-sub">
-          {derived.providers.find(p => p.id === mo.prov)?.name || mo.prov} · {t('上游')} {mo.up}
-          {mo.alias.length ? ` · ↔ ${mo.alias.join(', ')}` : ''}
-        </div>
-        <div className="card card-pad">
-          <div className="erow"><span className="elbl">{t('模型 ID')}</span><input className="eval" aria-label={t('模型 ID')} defaultValue={mo.id} readOnly title={t('无后端')} /></div>
-          <div className="erow"><span className="elbl">{t('上游模型名')}</span><input className="eval" aria-label={t('上游模型名')} defaultValue={mo.up} readOnly title={t('无后端')} /></div>
-          <div className="erow">
-            <span className="elbl">{t('上下文长度')}</span>
-            <input className="eval" ref={ctxRef} aria-label={t('上下文长度')} type="number" min={0} step={1} defaultValue={mo.ctx ? Math.round(mo.ctx / 1000) : 0} />
-            <span className="eunit">{t('K')}</span>
-          </div>
-          <div className="erow">
-            <span className="elbl">{t('输入价格')}</span>
-            <input className="eval" ref={priceRef} aria-label={t('输入价格')} type="number" step={0.01} defaultValue={mo.pIn} />
-            <span className="eunit">{t('¥/1M tok')}</span>
-          </div>
-          <div className="erow">
-            <span className="elbl">{t('输出价格')}</span>
-            <input className="eval" ref={poutRef} aria-label={t('输出价格')} type="number" step={0.01} defaultValue={mo.pOut} />
-            <span className="eunit">{t('¥/1M tok')}</span>
-          </div>
-          <div className="erow">
-            <span className="elbl">{t('启用')}</span>
-            <span className={'mc-sw' + (mo.on ? ' on' : '')} onClick={() => toggleModelOn(mo, refresh)}>
-              <span className="track"></span><span className="slabel">{mo.on ? t('是') : t('否')}</span>
-            </span>
-          </div>
-          <div className="erow">
-            <span className="elbl">{t('图片输入')}</span>
-            <span className={'mc-sw' + (mo.img ? ' on' : '')} onClick={() => toggleModelImg(mo, refresh)}>
-              <span className="track"></span><span className="slabel">{mo.img ? t('是') : t('否')}</span>
-            </span>
-          </div>
-          <div className="erow">
-            <span className="elbl">{t('别名')}</span>
-            <div className="alias-list">
-              {mo.alias.length ? mo.alias.map(a => (
-                <span className="keytag" key={a}>
-                  {a}{' '}
-                  <a
-                    href="#"
-                    aria-label={t('删除别名')}
-                    className="alias-x"
-                    style={{ color: 'var(--color-feedback-error-text)', textDecoration: 'none' }}
-                    onClick={e => { e.preventDefault(); delAlias(a); }}
-                  ><Icon name="x" /></a>
-                </span>
-              )) : <span className="faint" style={{ fontSize: '0.75rem' }}>{t('无')}</span>}
-              <input className="eval" ref={aliasRef} aria-label={t('添加别名')} placeholder={t('添加别名')} style={{ maxWidth: '7.5rem' }} />
-              <button className="small" onClick={addAlias}>{t('添加')}</button>
-            </div>
-          </div>
-        </div>
-        <div className="row" style={{ marginTop: '1rem', gap: '0.625rem' }}>
-          <button className="primary" onClick={save}>{t('保存')}</button>
-          <button className="small" onClick={() => ui({ editingModel: null })}>{t('取消')}</button>
-        </div>
       </div>
     </>
   );

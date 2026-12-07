@@ -225,41 +225,11 @@ pub async fn set_rate_limits(
     ok(cfg)
 }
 
-/// PUT /api/providers/{id}/price-table — replace a provider's per-model price
-/// table (spec §2.2 `price`, sort I). Body `{table: {model: ¥/1M tok}}`;
-/// missing models = 0 (free). Lets the UI edit model prices (the prototype's
-/// model-edit price field) without a full config import.
-pub async fn update_price_table(
-    State(app): State<std::sync::Arc<App>>,
-    Path(id): Path<String>,
-    Json(input): Json<PriceTableInput>,
-) -> Response {
-    let mut found = false;
-    let cfg = app.write_config(|c| {
-        if let Some(p) = c.providers.iter_mut().find(|p| p.id == id) {
-            p.price_table = input.table;
-            if let Some(ot) = input.output_table {
-                p.output_price_table = ot;
-            }
-            found = true;
-        }
-    });
-    if found {
-        ok(cfg)
-    } else {
-        err(StatusCode::NOT_FOUND, "provider not found")
-    }
-}
-
-#[derive(serde::Deserialize)]
-pub struct PriceTableInput {
-    /// logical model id -> CNY per 1M tokens. Missing entry = 0 (free).
-    pub table: std::collections::BTreeMap<String, f64>,
-    /// logical model id -> output CNY per 1M tokens. Optional: when absent the
-    /// output price table is left untouched (so a price-only edit doesn't wipe it).
-    #[serde(default)]
-    pub output_table: Option<std::collections::BTreeMap<String, f64>>,
-}
+// (The price-table / context-length / aliases endpoints were removed together
+// with the model detail/edit page — v0.8.7-beta2. Those settings are
+// gateway.json territory now, same as the strategy editors. The price /
+// context / alias fields stay in the config schema and in /api/status for
+// the cards' read-only display.)
 
 pub async fn delete_provider(
     State(app): State<std::sync::Arc<App>>,
@@ -430,48 +400,9 @@ pub async fn clear_key_cooldown(
 }
 
 // ---------- aliases ----------
-
-#[derive(serde::Deserialize)]
-pub struct AliasInput {
-    pub alias: String,
-    pub model: String,
-}
-
-pub async fn set_alias(
-    State(app): State<std::sync::Arc<App>>,
-    Path(id): Path<String>,
-    Json(input): Json<AliasInput>,
-) -> Response {
-    let mut found = false;
-    let cfg = app.write_config(|c| {
-        if let Some(p) = c.providers.iter_mut().find(|p| p.id == id) {
-            p.aliases.insert(input.alias.trim().to_string(), input.model.trim().to_string());
-            found = true;
-        }
-    });
-    if found {
-        ok(cfg)
-    } else {
-        err(StatusCode::NOT_FOUND, "provider not found")
-    }
-}
-
-pub async fn delete_alias(
-    State(app): State<std::sync::Arc<App>>,
-    Path((id, alias)): Path<(String, String)>,
-) -> Response {
-    let mut found = false;
-    let cfg = app.write_config(|c| {
-        if let Some(p) = c.providers.iter_mut().find(|p| p.id == id) {
-            found = p.aliases.remove(&alias).is_some();
-        }
-    });
-    if found {
-        ok(cfg)
-    } else {
-        err(StatusCode::NOT_FOUND, "alias not found")
-    }
-}
+// (set_alias / delete_alias removed with the model detail page — see the
+// price-table note above. Aliases still load from gateway.json and are
+// advertised in /v1/models.)
 
 // ---------- managed models ----------
 
@@ -632,29 +563,6 @@ pub async fn import_models(
         }
     });
     ok(serde_json::json!({ "imported": imported, "config": cfg }))
-}
-
-#[derive(serde::Deserialize)]
-pub struct ContextInput {
-    /// New context window in tokens. `None` = clear (unknown).
-    pub context_length: Option<u32>,
-}
-
-/// PUT /api/providers/{id}/models/{model_id}/context-length — set a managed
-/// model's `context_length` (informational; shown on the card as "Nk").
-pub async fn set_model_context(
-    State(app): State<std::sync::Arc<App>>,
-    Path((id, model_id)): Path<(String, String)>,
-    Json(input): Json<ContextInput>,
-) -> Response {
-    let cfg = app.write_config(|c| {
-        if let Some(p) = c.providers.iter_mut().find(|p| p.id == id) {
-            if let Some(m) = p.models.iter_mut().find(|m| m.id == model_id) {
-                m.context_length = input.context_length;
-            }
-        }
-    });
-    ok(cfg)
 }
 
 #[derive(serde::Deserialize)]

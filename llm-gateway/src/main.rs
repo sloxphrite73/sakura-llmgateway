@@ -341,7 +341,6 @@ async fn main() {
             "/api/providers/{id}",
             put(admin::update_provider).delete(admin::delete_provider),
         )
-        .route("/api/providers/{id}/price-table", put(admin::update_price_table))
         .route("/api/providers/{id}/rate-limits", put(admin::set_rate_limits))
         .route("/api/providers/{id}/models", post(admin::add_model))
         .route(
@@ -349,10 +348,6 @@ async fn main() {
             delete(admin::delete_model).put(admin::toggle_model),
         )
         .route("/api/providers/{id}/models/import", post(admin::import_models))
-        .route(
-            "/api/providers/{id}/models/{model_id}/context-length",
-            put(admin::set_model_context),
-        )
         .route(
             "/api/providers/{id}/models/{model_id}/supports-images",
             put(admin::set_model_images),
@@ -364,11 +359,6 @@ async fn main() {
         .route("/api/providers/{id}/keys", post(admin::add_key))
         .route("/api/providers/{id}/keys/{key_id}", delete(admin::delete_key).put(admin::update_key_seed))
         .route("/api/keys/{key_id}/cooldown", delete(admin::clear_key_cooldown))
-        .route("/api/providers/{id}/aliases", post(admin::set_alias))
-        .route(
-            "/api/providers/{id}/aliases/{alias}",
-            delete(admin::delete_alias),
-        )
         .route("/api/settings", put(admin::update_settings))
         .route("/api/strategy", get(admin::get_strategy))
         .route("/api/proxy/test", post(admin::proxy_test))

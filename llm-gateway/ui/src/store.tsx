@@ -35,7 +35,8 @@ export interface UiState {
   localProv: string | null;
   modelTab: 'info' | 'groups';
   modelFilter: string;
-  editingModel: number | null;
+  /** models-page search box: substring over model id + alias (case-insensitive) */
+  modelSearch: string;
   groupEdit: GroupEdit | null;
   keyFilter: string;
   addState: AddState;
@@ -72,8 +73,8 @@ function reducer(s: AppState, a: Action): AppState {
 
 /* ============ UI state persistence (survive Android rotation reloads) ============ */
 const UI_STATE_KEYS = [
-  'tab', 'addState', 'editingModel', 'groupEdit', 'keyFilter',
-  'modelFilter', 'modelTab',
+  'tab', 'addState', 'groupEdit', 'keyFilter',
+  'modelFilter', 'modelTab', 'modelSearch',
 ] as const;
 
 function saveUiState(ui: UiState): void {
@@ -108,7 +109,7 @@ function initialState(): AppState {
       localProv: null,
       modelTab: 'info',
       modelFilter: 'all',
-      editingModel: null,
+      modelSearch: '',
       groupEdit: null,
       keyFilter: 'all',
       addState: null,
@@ -246,9 +247,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   /* ---------- misc actions ---------- */
   const setTab = useCallback((id: TabId) => {
-    const patch: Partial<UiState> = { tab: id };
-    if (id !== 'models') patch.editingModel = null;
-    dispatch({ type: 'ui', patch });
+    dispatch({ type: 'ui', patch: { tab: id } });
     if (id === 'apikeys') refreshAkStatus();
   }, [refreshAkStatus]);
 
@@ -257,7 +256,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const setModelTab = useCallback((mt: 'info' | 'groups') => {
-    dispatch({ type: 'ui', patch: { modelTab: mt, editingModel: null, groupEdit: null } });
+    dispatch({ type: 'ui', patch: { modelTab: mt, groupEdit: null } });
   }, []);
 
   const setLang = useCallback((l: Lang) => {
@@ -327,10 +326,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       if (!w.SakuraAndroid) return;
       const u = state.ui;
       const wide = (u.tab === 'providers' && !!u.addState)
-        || (u.tab === 'models' && (u.editingModel != null || !!u.groupEdit));
+        || (u.tab === 'models' && !!u.groupEdit);
       w.SakuraAndroid.setLandscape(wide);
     } catch (_) { /* ignore */ }
-  }, [state.ui.tab, state.ui.addState, state.ui.editingModel, state.ui.groupEdit]);
+  }, [state.ui.tab, state.ui.addState, state.ui.groupEdit]);
 
   const controller: Controller = {
     state, derived, dispatch, ui, setData, setTab, setLocalProv, setModelTab, setLang,
