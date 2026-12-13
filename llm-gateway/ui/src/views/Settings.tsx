@@ -77,7 +77,7 @@ export function SettingsView() {
     const file = ev.target.files && ev.target.files[0];
     ev.target.value = '';
     if (!file) return;
-    if (!confirm(tp('导入 {n} 将整体替换当前配置（含端口与鉴权设置），确定继续？', { n: file.name }))) return;
+    if (!confirm(tp('导入 {n}？', { n: file.name }))) return;
     try {
       const content = await file.text();
       JSON.parse(content);
@@ -93,7 +93,7 @@ export function SettingsView() {
     const file = ev.target.files && ev.target.files[0];
     ev.target.value = '';
     if (!file) return;
-    if (!confirm(tp('导入旧版配置 {n}？仅采纳提供商/Key/模型/智能冷却，保留当前全局设置。', { n: file.name }))) return;
+    if (!confirm(tp('导入 {n}？', { n: file.name }))) return;
     try {
       const content = await file.text();
       JSON.parse(content);
@@ -105,8 +105,6 @@ export function SettingsView() {
 
   return (
     <>
-      <h2 className="board-title">{t('设置')}</h2>
-      <div className="board-note">{t('全局设置 · 端口修改后重启生效')}</div>
       <div className="section">
         <div className="section-title">{t('基本')}</div>
         <div className="card card-pad">
@@ -131,7 +129,7 @@ export function SettingsView() {
               <input
                 ref={proxyUrlRef}
                 aria-label={t('代理地址')}
-                placeholder="http://127.0.0.1:7890 · socks5://…"
+                placeholder={t('代理地址')}
                 defaultValue={s.proxy_url || ''}
               />
             </label>
@@ -144,13 +142,13 @@ export function SettingsView() {
               <input type="checkbox" ref={authRef} defaultChecked={!!(s.auth && s.auth.enabled)} />
               {' '}<span className="muted" style={{ fontSize: '0.8125rem' }}>{t('启用本地 API 鉴权')}</span>
             </label>
-            <input ref={authKeysRef} placeholder={t('鉴权 Key，逗号分隔')} defaultValue={(s.auth && s.auth.keys || []).join(',')} style={{ flex: 1, minWidth: '15rem' }} />
+            <input ref={authKeysRef} placeholder={t('鉴权 Key')} defaultValue={(s.auth && s.auth.keys || []).join(',')} style={{ flex: 1, minWidth: '15rem' }} />
             <button className="primary" onClick={save}>{t('保存设置')}</button>
           </div>
         </div>
       </div>
       <div className="section">
-        <div className="section-title">{t('主题')} <span className="note">{t('点击卡片即时切换 · 保存在网关配置')}</span></div>
+        <div className="section-title">{t('主题')}</div>
         <div className="mc-grid">
           {themes.map(th => (
             <div
@@ -182,20 +180,16 @@ export function SettingsView() {
             <input type="file" ref={importRef} accept=".json,application/json" style={{ display: 'none' }} onChange={importConfig} />
             <input type="file" ref={importLegacyRef} accept=".json,application/json" style={{ display: 'none' }} onChange={importLegacyConfig} />
           </div>
-          <div className="faint" style={{ fontSize: '0.75rem', marginTop: '0.625rem' }}>{t('gateway.json · 导入即时热生效')}</div>
-          <div className="faint" style={{ fontSize: '0.75rem' }}>{t('旧版导入：仅采纳提供商/Key/模型/智能冷却，保留当前全局设置')}</div>
         </div>
       </div>
       {window.SakuraAndroid ? (
         <div className="section">
           <div className="section-title">{t('安卓后台保活')}</div>
           <div className="card card-pad">
-            <div className="faint" style={{ fontSize: '0.8125rem' }}>{t('为防止系统（尤其小米/澎湃）清理后台：① 免除电池优化；② 允许自启动；③ 在最近任务页把本应用加锁')}</div>
-            <div className="row" style={{ marginTop: '0.875rem', gap: '0.625rem', flexWrap: 'wrap' }}>
+            <div className="row" style={{ gap: '0.625rem', flexWrap: 'wrap' }}>
               <button onClick={() => window.SakuraAndroid!.openBatterySettings()}>{t('免除电池优化')}</button>
               <button onClick={() => window.SakuraAndroid!.openAutostartSettings()}>{t('打开自启动设置')}</button>
             </div>
-            <div className="faint" style={{ fontSize: '0.75rem', marginTop: '0.625rem' }}>{t('自启动权限只能由你手动开启（系统不允许应用代开）；另外建议在最近任务页长按本应用卡片选择「锁定」。开机后网关会自动启动。')}</div>
           </div>
         </div>
       ) : null}

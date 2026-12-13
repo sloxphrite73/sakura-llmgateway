@@ -54,8 +54,6 @@ export function StatsView() {
 
   return (
     <>
-      <h2 className="board-title">{t('统计')}</h2>
-      <div className="board-note">{t('请求与 Token 用量 · 数据持久化，重启不丢失')}</div>
       <div className="section">
         <div className="section-title">{t('总览')}</div>
         <div className="stat-grid">
@@ -67,7 +65,7 @@ export function StatsView() {
         </div>
       </div>
       <div className="section">
-        <div className="section-title">{t('过去 24 小时请求')} <span className="note">{t('每小时一柱 · 绿=成功 红=失败')}</span></div>
+        <div className="section-title">{t('过去 24 小时请求')}</div>
         <div className="card card-pad">
           {hist.length ? (
             <>
@@ -100,7 +98,7 @@ export function StatsView() {
         </div>
       </div>
       <div className="section">
-        <div className="section-title">{t('过去 24 小时 Token 用量')} <span className="note">{t('每小时一柱')}</span></div>
+        <div className="section-title">{t('过去 24 小时 Token 用量')}</div>
         <div className="card card-pad">
           {hist.length ? (
             <>

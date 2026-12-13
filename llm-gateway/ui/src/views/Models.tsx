@@ -5,7 +5,7 @@
    image-input toggles, and the search box filters the list by model id or
    alias on top of the provider chips. */
 
-import React, { useRef, useState } from 'react';
+import React, { useState } from 'react';
 import { api } from '../api';
 import { t, tp } from '../i18n';
 import { toast } from '../toast';
@@ -16,8 +16,6 @@ export function ModelsView() {
   const { state, setModelTab } = useApp();
   return (
     <>
-      <h2 className="board-title">{t('模型')}</h2>
-      <div className="board-note">{t('模型信息：所有模型条目大列表 · 模型组：跨提供商同模型编组')}</div>
       <div className="subtabs">
         <button className={state.ui.modelTab === 'info' ? 'active' : ''} onClick={() => setModelTab('info')}>{t('模型信息')}</button>
         <button className={state.ui.modelTab === 'groups' ? 'active' : ''} onClick={() => setModelTab('groups')}>{t('模型组管理')}</button>
@@ -52,10 +50,8 @@ function ModelList() {
     : byProv;
   const fchips: [string, string][] = [['all', t('全部')], ...providers.map(p => [p.id, p.name.split(' ')[0]] as [string, string])];
   const [fetching, setFetching] = useState(false);
-  const provSelRef = useRef<HTMLSelectElement>(null);
-
   const fetchUpstreamModels = async () => {
-    const pid = provSelRef.current ? provSelRef.current.value : '';
+    const pid = state.ui.modelFilter === 'all' ? (providers[0]?.id || '') : state.ui.modelFilter;
     if (!pid) { toast(t('请先选择提供商')); return; }
     setFetching(true);
     let modelsUp: string[];
@@ -80,35 +76,24 @@ function ModelList() {
 
   return (
     <>
-      <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap', marginBottom: '1rem' }}>
-        <div className="chips" style={{ marginBottom: 0 }}>
-          {fchips.map(fc => (
-            <span
-              key={fc[0]}
-              className={'chip' + (state.ui.modelFilter === fc[0] ? ' active' : '')}
-              onClick={() => ui({ modelFilter: fc[0] })}
-            >{fc[1]}</span>
-          ))}
-        </div>
-        <input
-          style={{ maxWidth: '11rem' }}
-          aria-label={t('搜索模型 / 别名')}
-          placeholder={t('搜索模型 / 别名')}
-          value={state.ui.modelSearch}
-          onChange={e => ui({ modelSearch: e.target.value })}
-        />
+      <div className="chips" style={{ marginBottom: '1rem' }}>
+        {fchips.map(fc => (
+          <span
+            key={fc[0]}
+            className={'chip' + (state.ui.modelFilter === fc[0] ? ' active' : '')}
+            onClick={() => ui({ modelFilter: fc[0] })}
+          >{fc[1]}</span>
+        ))}
       </div>
       <div className="mf-row">
         <div className="mf-left">
-          <span className="faint" style={{ fontSize: '0.75rem' }}>{t('提供商')}</span>
-          <select
-            ref={provSelRef}
-            aria-label={t('提供商')}
-            value={state.ui.modelFilter === 'all' ? (providers[0] ? providers[0].id : '') : state.ui.modelFilter}
-            onChange={e => ui({ modelFilter: e.target.value })}
-          >
-            {providers.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
-          </select>
+          <input
+            style={{ maxWidth: '16rem' }}
+            aria-label={t('搜索模型 / 别名')}
+            placeholder={t('搜索模型 / 别名')}
+            value={state.ui.modelSearch}
+            onChange={e => ui({ modelSearch: e.target.value })}
+          />
         </div>
         <button onClick={fetchUpstreamModels} disabled={fetching}>{fetching ? t('拉取中…') : t('从上游获取模型')}</button>
       </div>
@@ -123,16 +108,6 @@ function ModelList() {
                   {mo.alias.length ? ` · ↔ ${mo.alias.join(', ')}` : ''}
                 </div>
               </div>
-              {/* image-input toggle (left) + enable toggle, same switch style;
-                  both PUT immediately, no save button */}
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem' }}>
-                <span className={'mc-sw' + (mo.img ? ' on' : '')} onClick={() => toggleModelImg(mo, refresh)} title={t('图片输入')}>
-                  <span className="track"></span><span className="slabel">{mo.img ? t('是') : t('否')}</span>
-                </span>
-                <span className={'mc-sw' + (mo.on ? ' on' : '')} onClick={() => toggleModelOn(mo, refresh)} title={t('启用/禁用')}>
-                  <span className="track"></span><span className="slabel">{mo.on ? t('启用') : t('禁用')}</span>
-                </span>
-              </span>
             </div>
             <div className="mc-meta">
               <span>{t('上下文')} <b>{(mo.ctx / 1000).toFixed(0)}k</b></span>
@@ -142,6 +117,36 @@ function ModelList() {
             <div className="mc-hover">
               <span>avgTPS <b>{mo.tps ? mo.tps.toFixed(1) : '-'}</b></span>
               <span>avgTFTT <b>{mo.tftt ? mo.tftt + 'ms' : '-'}</b></span>
+            </div>
+            <div className="mc-controls" aria-label={t('模型设置')}>
+              <label className="mc-control">
+                <span className="mc-control-label">{t('支持图片')}</span>
+                <span
+                  role="switch"
+                  aria-checked={mo.img}
+                  tabIndex={0}
+                  className={'mc-sw' + (mo.img ? ' on' : '')}
+                  onClick={() => toggleModelImg(mo, refresh)}
+                  onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleModelImg(mo, refresh); } }}
+                  title={t('图片输入')}
+                >
+                  <span className="track"></span><span className="slabel">{mo.img ? t('是') : t('否')}</span>
+                </span>
+              </label>
+              <label className="mc-control mc-control-enabled">
+                <span className="mc-control-label">{t('状态')}</span>
+                <span
+                  role="switch"
+                  aria-checked={mo.on}
+                  tabIndex={0}
+                  className={'mc-sw' + (mo.on ? ' on' : '')}
+                  onClick={() => toggleModelOn(mo, refresh)}
+                  onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleModelOn(mo, refresh); } }}
+                  title={t('启用/禁用')}
+                >
+                  <span className="track"></span><span className="slabel">{mo.on ? t('启用') : t('禁用')}</span>
+                </span>
+              </label>
             </div>
           </div>
         ))}
@@ -174,7 +179,7 @@ function ModelGroups() {
 
   return (
     <div className="section">
-      <div className="section-title">{t('模型组')} <span className="note">{t('同一模型跨提供商编组 · 每个模型恒属且仅属一组')}</span></div>
+      <div className="section-title">{t('模型组')}</div>
       <div className="card"><table className="cards">
         <tbody>
           <tr><th>{t('组名')}</th><th>{t('成员 (provider · model)')}</th><th>{t('成员数')}</th><th></th></tr>
@@ -199,7 +204,6 @@ function ModelGroups() {
       </table></div>
       <div className="row" style={{ marginTop: '0.75rem' }}>
         <button className="small" onClick={newGroup}>{t('+ 新建模型组')}</button>
-        <span className="faint" style={{ fontSize: '0.75rem' }}>{t('多成员组在"模型优先"模式下跨提供商兜底，长上下文靠排序而非换模型')}</span>
       </div>
     </div>
   );

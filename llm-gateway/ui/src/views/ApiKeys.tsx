@@ -77,11 +77,6 @@ export function ApiKeysView() {
 
   return (
     <div className="ak-layout">
-      <h2 className="board-title">{t('API Key')}</h2>
-      <div className="board-note">
-        {t('全局状态总览 · 跨所有提供商一张表')}
-        {state.ui.recycled ? ` · ${tp('已回收 {n} 把', { n: state.ui.recycled })}` : ''}
-      </div>
       {state.ui.akEdit ? <AkEditModal kid={state.ui.akEdit} /> : null}
       <div className="card card-pad" style={{ marginBottom: '1.25rem', flex: 'none' }}>
         <div className="ak-add">
@@ -93,7 +88,7 @@ export function ApiKeysView() {
               ref={keyInputRef}
               className="ak-key-input"
               aria-label={t('API Key')}
-              placeholder={t('粘贴 API Key，多个每行一个；可在 Key 前加名字，空格分隔')}
+              placeholder={t('API Key')}
               rows={2}
             ></textarea>
             <button className="ak-paste" type="button" aria-label={t('从剪贴板粘贴')} title={t('从剪贴板粘贴')} onClick={akPaste}>
@@ -103,7 +98,7 @@ export function ApiKeysView() {
           <button className="primary small" type="button" onClick={akAdd}>{t('添加')}</button>
         </div>
         <div className="ak-recycle" style={{ marginTop: '0.875rem' }}>
-          <button className="small" type="button" onClick={akRecycle} disabled={!invCount}>{t('移动所有无效Key至回收站')}</button>
+          <button className="small" type="button" onClick={akRecycle} disabled={!invCount}>{t('删除所有无效 Key')}</button>
         </div>
       </div>
       <div className="chips" style={{ marginBottom: '0.875rem', flex: 'none' }}>
@@ -231,7 +226,7 @@ function AkEditModal({ kid }: { kid: string }) {
           <div className="edit-name grp-sans">{t('编辑Key信息')}</div>
           <label className="field">
             <span>{t('名字')}</span>
-            <input className="val" id="ak-dname" type="text" aria-label={t('名字')} placeholder={t('留空 = 显示掩码 Key')} defaultValue={k.dname || ''} />
+            <input className="val" id="ak-dname" type="text" aria-label={t('名字')} placeholder="" defaultValue={k.dname || ''} />
           </label>
           <label className="field">
             <span>Key</span>

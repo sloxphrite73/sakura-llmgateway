@@ -23,7 +23,6 @@ export function ProvidersView() {
 
   return (
     <>
-      <h2 className="board-title prov-board-title">{t('提供商')}</h2>
       <div className={'prov-board' + (providers.length ? '' : ' empty') + (adding ? ' adding' : '')}>
         <div className="prov-list-col">
           <div className="pl-head">
@@ -48,15 +47,10 @@ export function ProvidersView() {
         <div className="prov-detail-col">
           {adding ? <AddView /> : (p ? (
             <>
-              <h2 className="board-title">{p.name}</h2>
-              <div className="board-note">{t('基本信息 + 限额（已归并到提供商下）')}</div>
               <ProviderDetail key={p.id} p={p} />
             </>
           ) : (
-            <>
-              <h2 className="board-title">{t('提供商')}</h2>
-              <div className="board-note">{t('暂无提供商，点击「+ 添加」创建')}</div>
-            </>
+            <></>
           ))}
         </div>
       </div>
@@ -66,9 +60,7 @@ export function ProvidersView() {
 
 function ProviderDetail({ p }: { p: UiProvider }) {
   const { derived, refresh } = useApp();
-  const { models, keys } = derived;
-  const kc = keys.filter(k => k.prov === p.id).length;
-  const mc = models.filter(mo => mo.prov === p.id).length;
+  const { models } = derived;
   const dm = p.detectedMetrics || { rpm: 0, tpm: 0 };
   const liveR = dm.rpm, liveT = dm.tpm;
   const [autoR, setAutoR] = useState(p.rpmLimit == null);
@@ -160,13 +152,10 @@ function ProviderDetail({ p }: { p: UiProvider }) {
               <option value="anthropic">anthropic</option>
             </select>
           </div>
-          <div className="faint" style={{ fontSize: '0.75rem', marginTop: '0.25rem' }}>
-            {tp('托管模型 {mc} 个 · Key {kc} 把（Key 在 API Key 板统一管理）', { mc, kc })}
-          </div>
         </div>
       </div>
       <div className="section">
-        <div className="section-title">{t('配额与速率')} <span className="note">{t('RPM/TPM 可手填或采用自动检测')}</span></div>
+        <div className="section-title">{t('配额与速率')}</div>
         <div className="card card-pad">
           <div className="pd-field pd-row">
             <span className="lbl">{t('RPM')}</span>
@@ -219,7 +208,7 @@ function ProviderDetail({ p }: { p: UiProvider }) {
         </div>
       </div>
       <div className="section">
-        <div className="section-title">{t('网络代理')} <span className="note">{t('覆盖全局代理设置 · 环回地址永远直连')}</span></div>
+        <div className="section-title">{t('网络代理')}</div>
         <div className="card card-pad">
           <div className="pd-field">
             <span className="lbl">{t('代理模式')}</span>
@@ -240,7 +229,7 @@ function ProviderDetail({ p }: { p: UiProvider }) {
               className={'val mono' + (pMode !== 'manual' ? ' locked' : '')}
               ref={pProxyUrlRef}
               aria-label={t('代理地址')}
-              placeholder="http://127.0.0.1:7890 · socks5://…"
+              placeholder={t('代理地址')}
               defaultValue={p.purl || ''}
               readOnly={pMode !== 'manual'}
             />
@@ -283,8 +272,6 @@ function AddChoose() {
       <div className="edit-head">
         <button className="ghost" onClick={() => ui({ addState: null })}>{t('← 返回')}</button>
       </div>
-      <h2 className="board-title">{t('添加提供商')}</h2>
-      <div className="board-note">{t('从免费目录选一家，或自定义填入')}</div>
       <div className="add-choose">
         <button
           className="add-pick"
@@ -297,7 +284,6 @@ function AddChoose() {
           <span className="ap-icon"><Icon name="addCustom" /></span>
           <span className="ap-text">
             <span className="ap-title">{t('自定义提供商')}</span>
-            <span className="ap-desc">{t('手动填写 base_url、协议与模型')}</span>
           </span>
           <span className="ap-arrow">→</span>
         </button>
@@ -309,7 +295,6 @@ function AddChoose() {
           <span className="ap-icon"><Icon name="addCatalog" /></span>
           <span className="ap-text">
             <span className="ap-title">{t('已有的提供商')}</span>
-            <span className="ap-desc">{t('从免费目录选一家，预填 base_url / 协议 / 模型')}</span>
           </span>
           <span className="ap-arrow">→</span>
         </button>
@@ -321,14 +306,11 @@ function AddChoose() {
 function AddCatalog() {
   const { state, ui } = useApp();
   const catalog = state.data.catalog;
-  const lang = state.ui.lang;
   return (
     <>
       <div className="edit-head">
         <button className="ghost" onClick={() => ui({ addState: 'choose' })}>{t('← 返回')}</button>
       </div>
-      <h2 className="board-title">{t('已有的提供商')}</h2>
-      <div className="board-note">{t('免费目录 · 点一张预填配置')}</div>
       <div className="mc-grid">
         {catalog.map((c, i) => (
           <div
@@ -349,9 +331,6 @@ function AddCatalog() {
             <div className="mc-meta">
               <span>{t('模型')} <b>{(c.free_models || []).length}</b></span>
               <span>{t('协议')} <b>{c.protocol}</b></span>
-            </div>
-            <div className="mc-prov">
-              {lang === 'en' ? (c.notes_en || c.notes_zh || c.note || '') : (c.notes_zh || c.notes_en || c.note || '')}
             </div>
             <span className="mc-arrow">→</span>
           </div>
@@ -421,8 +400,6 @@ function AddForm() {
       <div className="edit-head">
         <button className="ghost" onClick={back}>{t('← 返回')}</button>
       </div>
-      <h2 className="board-title">{isCatalog ? t('添加：') + d.name : t('自定义提供商')}</h2>
-      <div className="board-note">{isCatalog ? t('已从目录预填，可改 · 粘 Key 后添加') : t('手动填写 · 粘 Key 后添加')}</div>
       <div className="card card-pad">
         <div className="pd-field">
           <span className="lbl">{t('名称')}</span>
@@ -457,7 +434,7 @@ function AddForm() {
             <input
               ref={modelInputRef}
               aria-label={t('添加模型')}
-              placeholder={t('添加模型 id')}
+              placeholder={t('模型')}
               style={{ maxWidth: '11rem' }}
               onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); addModel(); } }}
             />
@@ -470,7 +447,7 @@ function AddForm() {
             <input
               className="ak-key-input"
               aria-label={t('API Key')}
-              placeholder={t('粘贴 API Key')}
+              placeholder={t('API Key')}
               value={d.key}
               onChange={e => patch({ key: e.target.value })}
             />

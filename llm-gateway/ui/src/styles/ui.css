@@ -102,10 +102,24 @@ a { color: var(--color-text-link); text-decoration: none; } a:hover { color: var
 .main h2.board-title { font-size: 1.75rem; font-weight: 700; letter-spacing: -0.02em; line-height: 1.2; margin-bottom: 0.375rem; }
 .main .board-note { font-size: 0.8125rem; color: var(--color-text-tertiary); margin-bottom: 1.5rem; }
 
-.subtabs { display: flex; gap: 0.25rem; margin-bottom: 1.25rem; border-bottom: 1px solid var(--color-border-default); }
-.subtabs button { background: transparent; border: none; border-bottom: 2px solid transparent; color: var(--color-text-secondary); font-size: 0.875rem; padding: 0.5rem 1rem; cursor: pointer; font-weight: 500; }
+.subtabs { display: flex; gap: 0.75rem; margin-bottom: 1.5rem; border-bottom: 1px solid var(--color-border-default); }
+.subtabs button,
+.subtabs button:hover,
+.subtabs button.active {
+  appearance: none;
+  background: transparent;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  box-shadow: none;
+  color: var(--color-text-secondary);
+  font-size: 0.875rem;
+  padding: 0.5rem 0.625rem;
+  cursor: pointer;
+  font-weight: 500;
+}
 .subtabs button:hover { color: var(--color-text-link); }
-.subtabs button.active { color: var(--color-text-primary); border-bottom-color: var(--color-text-link); font-weight: 600; }
+.subtabs button.active { color: var(--color-text-link); border-bottom-color: var(--color-text-link); font-weight: 600; }
 
 /* ===== cards & sections ===== */
 .card { background: var(--color-surface-card); border: 1px solid var(--color-border-default); border-radius: 0.75rem; }
@@ -171,7 +185,7 @@ button.ghost:hover { color: var(--color-text-link); border-color: transparent; b
 .kv .v code { color: var(--color-text-link); }
 
 /* ===== chips & toggles ===== */
-.chips { display: flex; gap: 0.5rem; flex-wrap: wrap; }
+.chips { display: flex; gap: 0.75rem; flex-wrap: wrap; }
 .chip { font-size: 0.8125rem; border: 1px solid var(--color-border-strong); border-radius: 999px; padding: 0.3125rem 0.875rem; color: var(--color-text-secondary); cursor: pointer; background: transparent; transition: border-color .15s, color .15s, background .15s; }
 .chip:hover { border-color: var(--color-action-primary-hover); color: var(--color-text-link); background: var(--color-surface-raised); }
 .chip.active { background: var(--color-action-primary); border-color: var(--color-action-primary); color: var(--color-text-on-action); font-weight: 600; }
@@ -228,7 +242,7 @@ button.ghost:hover { color: var(--color-text-link); border-color: transparent; b
 .pd-field .val.locked { background: var(--color-surface-sunken); color: var(--color-text-disabled); border-color: var(--color-border-disabled); cursor: not-allowed; }
 .pd-field .val.locked:focus { border-color: var(--color-border-disabled); box-shadow: none; }
 
-.mf-row { display: flex; align-items: center; justify-content: space-between; gap: 1rem; margin: 1.25rem 0 0.5rem; }
+.mf-row { display: flex; align-items: center; justify-content: space-between; gap: 1rem; margin: 1.5rem 0 0.75rem; }
 .mf-left { display: flex; align-items: center; gap: 0.75rem; }
 .mf-row select { min-width: 13rem; }
 
@@ -239,10 +253,10 @@ button.ghost:hover { color: var(--color-text-link); border-color: transparent; b
 .alias-list { display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center; }
 
 /* ===== model cards ===== */
-.mc-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(19rem, 1fr)); gap: 1.25rem; }
+.mc-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(19rem, 1fr)); gap: 1.5rem; }
 .mc {
   position: relative; background: var(--color-surface-card); border: 1px solid var(--color-border-default); border-radius: 0.75rem;
-  padding: 1.25rem; cursor: pointer; display: flex; flex-direction: column; gap: 0.75rem; min-height: 6rem;
+  padding: 1.375rem; cursor: pointer; display: flex; flex-direction: column; gap: 1rem; min-height: 6rem;
   transition: border-color .15s, transform .15s, box-shadow .15s;
 }
 .mc:hover { border-color: var(--color-action-primary-hover); transform: translateY(-0.125rem); box-shadow: var(--shadow-md); }
@@ -260,6 +274,20 @@ button.ghost:hover { color: var(--color-text-link); border-color: transparent; b
 .mc-hover { display: flex; gap: 1.25rem; font-size: 0.75rem; color: var(--color-text-tertiary); font-variant-numeric: tabular-nums; opacity: 0; transition: opacity .15s; }
 .mc-hover b { color: var(--color-text-secondary); font-weight: 600; font-family: var(--font-mono); }
 .mc:hover .mc-hover { opacity: 1; }
+.mc-controls {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.75rem;
+  margin-top: 0.25rem;
+  padding-top: 0.25rem;
+  border-top: 0;
+}
+.mc-control { display: inline-flex; align-items: center; gap: 0.5rem; min-width: 0; }
+.mc-control-label { font-size: 0.75rem; color: var(--color-text-secondary); white-space: nowrap; }
+.mc-control-enabled { margin-left: auto; }
+.mc-controls .mc-sw { gap: 0.375rem; }
+.mc-sw:focus-visible { outline: 0.1875rem solid var(--color-border-focus); outline-offset: 0.125rem; border-radius: 999px; }
 .mc-arrow { position: absolute; right: 1rem; bottom: 1rem; color: var(--color-text-link); font-size: 1.125rem; opacity: 0; transition: opacity .15s, transform .15s; }
 .mc:hover .mc-arrow { opacity: 1; transform: translateX(0.1875rem); }
 
