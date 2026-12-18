@@ -1,11 +1,12 @@
 /* Settings view — globals + config import/export + Android keep-alive section.
    Port of renderSettings() / saveSettings() / importConfig() / importLegacyConfig(). */
 
-import React, { useRef } from 'react';
+import React, { useRef, useState } from 'react';
 import { api } from '../api';
 import { t, tp } from '../i18n';
 import { toast } from '../toast';
 import { useApp } from '../store';
+import type { PoolInfo } from '../types';
 
 declare global {
   interface Window {
@@ -16,6 +17,53 @@ declare global {
       openAutostartSettings(): void;
     };
   }
+}
+
+function PoolCard({ pool, onRefresh }: { pool: PoolInfo; onRefresh: () => Promise<void> }) {
+  const { state, setActivePool } = useApp();
+  const [name, setName] = useState(pool.name);
+  const [port, setPort] = useState(String(pool.api_port));
+  const [enabled, setEnabled] = useState(pool.enabled);
+  React.useEffect(() => { setName(pool.name); setPort(String(pool.api_port)); setEnabled(pool.enabled); }, [pool.id, pool.name, pool.api_port, pool.enabled]);
+  const toggleEnabled = async (value: boolean) => {
+    setEnabled(value);
+    try { await api('PUT', '/api/pools/' + encodeURIComponent(pool.id), { enabled: value }); await onRefresh(); }
+    catch (e) { setEnabled(!value); toast(t('失败: ') + (e as Error).message); }
+  };
+  const save = async () => {
+    try {
+      await api('PUT', '/api/pools/' + encodeURIComponent(pool.id), { name: name.trim(), api_port: Number(port) });
+      await onRefresh();
+      toast(t('已保存') + (pool.api_port !== Number(port) ? ' · ' + t('重启后生效') : ''));
+    } catch (e) { toast(t('失败: ') + (e as Error).message); }
+  };
+  const remove = async () => {
+    if (!confirm(tp('删除池 {name}？在途请求：{n}', { name: pool.name, n: pool.in_flight || 0 }))) return;
+    try {
+      await api('DELETE', '/api/pools/' + encodeURIComponent(pool.id));
+      const nextPool = state.data.pools.find(p => p.id !== pool.id);
+      if (state.ui.activePool === pool.id && nextPool) setActivePool(nextPool.id);
+      else await onRefresh();
+      toast(t('已删除'));
+    }
+    catch (e) { toast(t('失败: ') + (e as Error).message); }
+  };
+  return <div className="card card-pad">
+    <div className="row" style={{ justifyContent: 'space-between', marginBottom: '.75rem' }}>
+      <b>{pool.name}</b><span className="pill">{t(pool.mode === 'classic' ? '经典顺序' : 'TTFT 优先')}</span><span className={'pill' + (enabled ? '' : ' muted')}>{enabled ? t('启用') : t('已停用')}</span>
+    </div>
+    <div className="form-grid">
+      <label className="field"><span>{t('池名称')}</span><input value={name} onChange={e => setName(e.target.value)} /></label>
+      <label className="field"><span>{t('API 端口')}</span><input type="number" min="1" max="65535" value={port} onChange={e => setPort(e.target.value)} /></label>
+      <label className="field"><span>{t('池状态')}</span><input type="checkbox" checked={enabled} onChange={e => { void toggleEnabled(e.target.checked); }} /></label>
+    </div>
+    <div className="mc-prov" style={{ marginTop: '.5rem' }}>{t('监听端口')}: {pool.bound_port || t('尚未监听')} · {t('Key 数')}: {pool.key_count}{pool.in_flight ? ` · ${t('在途请求')}: ${pool.in_flight}` : ''}</div>
+    {pool.error ? <div className="mc-prov" style={{ color: 'var(--color-feedback-error-text)' }}>{pool.error}</div> : null}
+    <div className="row" style={{ marginTop: '.75rem', flexWrap: 'wrap' }}>
+      <button className="small" onClick={save}>{t('保存')}</button>
+      <button className="small" onClick={remove} style={{ color: 'var(--color-feedback-error-text)' }}>{t('删除')}</button>
+    </div>
+  </div>;
 }
 
 export function SettingsView() {
@@ -34,10 +82,7 @@ export function SettingsView() {
   const hedgeDlRef = useRef<HTMLInputElement>(null);
   const proxyModeRef = useRef<HTMLSelectElement>(null);
   const proxyUrlRef = useRef<HTMLInputElement>(null);
-  const apiPortRef = useRef<HTMLInputElement>(null);
   const uiPortRef = useRef<HTMLInputElement>(null);
-  const authRef = useRef<HTMLInputElement>(null);
-  const authKeysRef = useRef<HTMLInputElement>(null);
   const importRef = useRef<HTMLInputElement>(null);
   const importLegacyRef = useRef<HTMLInputElement>(null);
 
@@ -46,12 +91,7 @@ export function SettingsView() {
       await api('PUT', '/api/settings', {
         default_cooldown_secs: +(cooldownRef.current ? cooldownRef.current.value : 0) || 60,
         max_hold_secs: +(holdRef.current ? holdRef.current.value : 0),
-        api_port: +(apiPortRef.current ? apiPortRef.current.value : 0) || 8000,
         ui_port: +(uiPortRef.current ? uiPortRef.current.value : 0) || 8001,
-        auth: {
-          enabled: !!(authRef.current && authRef.current.checked),
-          keys: (authKeysRef.current ? authKeysRef.current.value : '').split(',').map(x => x.trim()).filter(Boolean),
-        },
         auth_invalid_secs: +(invalidRef.current ? invalidRef.current.value : 0) || 3600,
         quota_cooldown_secs: +(quotaRef.current ? quotaRef.current.value : 0) || 18000,
         // 0 = no cap (keep the historical window-drain estimate).
@@ -134,18 +174,39 @@ export function SettingsView() {
               />
             </label>
             <label className="field"><span>{t('429 视为不消耗配额')}</span><input ref={rlFreeRef} type="checkbox" defaultChecked={!!s.rate_limit_assume_free} /></label>
-            <label className="field"><span>{t('API 端口')}</span><input ref={apiPortRef} type="number" defaultValue={s.api_port || 8000} /></label>
             <label className="field"><span>{t('UI 端口')}</span><input ref={uiPortRef} type="number" defaultValue={s.ui_port || 8001} /></label>
           </div>
           <div className="row" style={{ marginTop: '0.875rem' }}>
-            <label className="row" style={{ gap: '0.375rem' }}>
-              <input type="checkbox" ref={authRef} defaultChecked={!!(s.auth && s.auth.enabled)} />
-              {' '}<span className="muted" style={{ fontSize: '0.8125rem' }}>{t('启用本地 API 鉴权')}</span>
-            </label>
-            <input ref={authKeysRef} placeholder={t('鉴权 Key')} defaultValue={(s.auth && s.auth.keys || []).join(',')} style={{ flex: 1, minWidth: '15rem' }} />
             <button className="primary" onClick={save}>{t('保存设置')}</button>
           </div>
         </div>
+      </div>
+      <div className="section">
+        <div className="section-title">{t('网关池')}</div>
+        <div className="muted" style={{ marginBottom: '.75rem' }}>{t('每个池使用独立的本机 API 端口；池增删和端口修改需重启，启停即时生效。')} {t('API 无客户端鉴权，仅监听本机，请勿对外暴露。')}</div>
+        <div className="row" style={{ marginBottom: '.75rem', flexWrap: 'wrap' }}>
+          <input id="new-pool-name" aria-label={t('池名称')} placeholder={t('池名称')} />
+          <input id="new-pool-port" aria-label={t('API 端口（留空自动分配）')} placeholder={t('API 端口（留空自动分配）')} type="number" min="1" />
+          <button className="primary small" onClick={async () => {
+            const nameEl = document.getElementById('new-pool-name') as HTMLInputElement | null;
+            const portEl = document.getElementById('new-pool-port') as HTMLInputElement | null;
+            const name = nameEl?.value.trim() || '';
+            if (!name) { toast(t('请填写池名称')); return; }
+            try {
+              const port = portEl?.value.trim();
+              await api('POST', '/api/pools', { name, ...(port ? { api_port: Number(port) } : {}), mode: 'ttft' });
+              if (nameEl) nameEl.value = '';
+              if (portEl) portEl.value = '';
+              await refresh();
+              toast(t('池已创建，重启后监听'));
+            } catch (e) { toast(t('失败: ') + (e as Error).message); }
+          }}>{t('新建池')}</button>
+        </div>
+        <div className="mc-grid">
+          {state.data.pools.map(pool => <PoolCard key={pool.id} pool={pool} onRefresh={refresh} />)}
+          {state.data.pools.length === 0 && <div className="empty">{t('暂无数据')}</div>}
+        </div>
+        {state.data.poolsRestartRequired && <div className="card card-pad" style={{ marginTop: '.75rem', color: 'var(--color-feedback-warning-text)' }}>{t('池端口或池列表有待重启生效的变更')}</div>}
       </div>
       <div className="section">
         <div className="section-title">{t('主题')}</div>

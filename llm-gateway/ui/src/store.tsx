@@ -6,14 +6,14 @@ import React, {
   createContext, useCallback, useContext, useEffect, useMemo,
   useReducer, useRef,
 } from 'react';
-import { api, apiText } from './api';
+import { api, apiText, getActivePool as getApiActivePool, setActivePool as setApiActivePool } from './api';
 import { adaptAll, type Adapted } from './adapt';
 import { setLang as setI18nLang, initLang, type Lang } from './i18n';
 import { applyTheme, DEFAULT_THEME_ID, type ThemeMeta } from './theme';
 import { toast } from './toast';
 import { t } from './i18n';
 import type {
-  CatalogEntry, ModelGroup, Stats, Status, Strategy,
+  CatalogEntry, ModelGroup, PoolInfo, PoolsResponse, Stats, Status, Strategy,
 } from './types';
 
 export type TabId = 'stats' | 'providers' | 'models' | 'strategy' | 'apikeys' | 'settings';
@@ -45,6 +45,7 @@ export interface UiState {
   akEditKey: string | null;
   recycled: number;
   histSel: HistSel | null;
+  activePool: string;
 }
 
 export interface DataState {
@@ -58,6 +59,8 @@ export interface DataState {
   themeId: string;
   /** effective server now (ms), ticked 1/s locally off the /api/status clock */
   now: number;
+  pools: PoolInfo[];
+  poolsRestartRequired: boolean;
 }
 
 export interface AppState { ui: UiState; data: DataState; }
@@ -118,11 +121,13 @@ function initialState(): AppState {
       akEditKey: null,
       recycled: 0,
       histSel: null,
+      activePool: getApiActivePool(),
       ...restoreUiState(),
     },
     data: {
       status: null, stats: null, catalog: [], strategy: null,
       modelGroups: [], themes: [], themeId: DEFAULT_THEME_ID, now: Date.now(),
+      pools: [], poolsRestartRequired: false,
     },
   };
 }
@@ -136,6 +141,7 @@ export interface Controller {
   setTab: (id: TabId) => void;
   setLocalProv: (id: string) => void;
   setModelTab: (mt: 'info' | 'groups') => void;
+  setActivePool: (id: string) => void;
   setLang: (l: Lang) => void;
   pname: (id: string) => string;
   refresh: () => Promise<void>;
@@ -164,6 +170,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const akSyncingRef = useRef(false);
   const expiredRef = useRef<Set<string>>(new Set());
   const lastStatsJsonRef = useRef('');
+  const poolRequestSeqRef = useRef(0);
 
   const ui = useCallback((patch: Partial<UiState>) => dispatch({ type: 'ui', patch }), []);
   const setData = useCallback((patch: Partial<DataState>) => dispatch({ type: 'data', patch }), []);
@@ -182,24 +189,33 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   /* ---------- full refresh ---------- */
   const refresh = useCallback(async () => {
+    const seq = ++poolRequestSeqRef.current;
     try {
-      const status = await api<Status>('GET', '/api/status');
-      const stats = await api<Stats>('GET', '/api/stats');
-      const cat = await api<{ providers?: CatalogEntry[] }>('GET', '/api/free-catalog');
-      const strategy = await api<Strategy>('GET', '/api/strategy');
-      const modelGroups = (await api<ModelGroup[]>('GET', '/api/model-groups')) || [];
-      let themes: ThemeMeta[] = [];
-      let themeId = stateRef.current.data.themeId;
-      try {
-        const th = await api<{ current?: string; themes?: ThemeMeta[] }>('GET', '/api/themes');
-        themes = th.themes || [];
-        if (th.current) themeId = th.current;
-      } catch (e) { /* older gateway without theme support */ }
+      const poolReply = await api<PoolsResponse>('GET', '/api/pools');
+      if (seq !== poolRequestSeqRef.current) return;
+      const pools = poolReply.pools || [];
+      const preferred = getApiActivePool() || stateRef.current.ui.activePool;
+      const activePool = pools.some(p => p.id === preferred) ? preferred : (pools[0]?.id || '');
+      setApiActivePool(activePool);
+      if (stateRef.current.ui.activePool !== activePool) {
+        dispatch({ type: 'ui', patch: { activePool, localProv: null, groupEdit: null, akEdit: null, akEditKey: null, addDraft: null, addState: null } });
+      }
+      const [status, stats, cat, strategy, modelGroups, themeReply] = await Promise.all([
+        api<Status>('GET', '/api/status'),
+        api<Stats>('GET', '/api/stats'),
+        api<{ providers?: CatalogEntry[] }>('GET', '/api/free-catalog'),
+        api<Strategy>('GET', '/api/strategy'),
+        api<ModelGroup[]>('GET', '/api/model-groups'),
+        api<{ current?: string; themes?: ThemeMeta[] }>('GET', '/api/themes').catch(() => ({} as { current?: string; themes?: ThemeMeta[] })),
+      ]);
+      if (seq !== poolRequestSeqRef.current || activePool !== getApiActivePool()) return;
+      const themes = themeReply.themes || [];
+      const themeId = themeReply.current || stateRef.current.data.themeId;
       offsetRef.current = (status.now_ms != null ? status.now_ms : Date.now()) - Date.now();
       try { lastStatsJsonRef.current = JSON.stringify(stats); } catch (_) { /* ignore */ }
       dispatch({
         type: 'data',
-        patch: { status, stats, catalog: (cat && cat.providers) || [], strategy, modelGroups, themes, themeId },
+        patch: { status, stats, catalog: (cat && cat.providers) || [], strategy, modelGroups: modelGroups || [], themes, themeId, pools, poolsRestartRequired: !!poolReply.restart_required },
       });
     } catch (e) { /* transient; next tick retries */ }
   }, []);
@@ -207,8 +223,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   /* ---------- api key live status (1s poll) ---------- */
   const refreshAkStatus = useCallback(async () => {
     if (document.hidden) return;
+    const seq = poolRequestSeqRef.current;
+    const pool = getApiActivePool();
     try {
       const status = await api<Status>('GET', '/api/status');
+      if (seq !== poolRequestSeqRef.current || pool !== getApiActivePool()) return;
       offsetRef.current = (status.now_ms != null ? status.now_ms : Date.now()) - Date.now();
       expiredRef.current.clear();
       dispatch({ type: 'data', patch: { status } });
@@ -218,8 +237,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   /* ---------- stats live refresh (1s poll, change-detected) ---------- */
   const refreshStats = useCallback(async () => {
     if (stateRef.current.ui.tab !== 'stats' || document.hidden) return;
+    const seq = poolRequestSeqRef.current;
+    const pool = getApiActivePool();
     try {
       const raw = await apiText('GET', '/api/stats');
+      if (seq !== poolRequestSeqRef.current || pool !== getApiActivePool()) return;
       if (raw === lastStatsJsonRef.current) return; // no change → no render
       lastStatsJsonRef.current = raw;
       dispatch({ type: 'data', patch: { stats: JSON.parse(raw) } });
@@ -259,6 +281,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     dispatch({ type: 'ui', patch: { modelTab: mt, groupEdit: null } });
   }, []);
 
+  const setActivePool = useCallback((id: string) => {
+    if (!id || id === getApiActivePool()) return;
+    poolRequestSeqRef.current++;
+    setApiActivePool(id);
+    expiredRef.current.clear();
+    lastStatsJsonRef.current = '';
+    dispatch({ type: 'ui', patch: { activePool: id, localProv: null, groupEdit: null, akEdit: null, akEditKey: null, addDraft: null, addState: null, keyFilter: 'all', modelFilter: 'all', modelSearch: '' } });
+    dispatch({ type: 'data', patch: { status: null, stats: null, strategy: null, modelGroups: [] } });
+    window.setTimeout(() => { void refresh(); }, 0);
+  }, [refresh]);
+
   const setLang = useCallback((l: Lang) => {
     setI18nLang(l);
     dispatch({ type: 'ui', patch: { lang: l } });
@@ -284,8 +317,6 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       await api('PUT', '/api/settings', {
         default_cooldown_secs: s.default_cooldown_secs ?? 60,
         max_hold_secs: s.max_hold_secs ?? 120,
-        auth: s.auth || { enabled: false, keys: [] },
-        api_port: s.api_port || 8000,
         ui_port: s.ui_port || 8001,
         theme: id,
       });
@@ -332,7 +363,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }, [state.ui.tab, state.ui.addState, state.ui.groupEdit]);
 
   const controller: Controller = {
-    state, derived, dispatch, ui, setData, setTab, setLocalProv, setModelTab, setLang,
+    state, derived, dispatch, ui, setData, setTab, setLocalProv, setModelTab, setActivePool, setLang,
     pname, refresh, refreshAkStatus, findRealKey, refreshModelGroups,
     setTheme,
   };

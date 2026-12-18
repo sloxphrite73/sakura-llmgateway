@@ -602,6 +602,7 @@ dependencies = [
  "serde_json",
  "tiktoken-rs",
  "tokio",
+ "tower",
  "uuid",
 ]
 

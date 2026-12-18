@@ -1,9 +1,18 @@
-use crate::config::{ApiKey, AuthSettings, ManagedModel, Provider};
+use crate::config::{ApiKey, ManagedModel, Provider};
 use crate::state::{now_ms, App};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+
+macro_rules! write_config {
+    ($app:expr, $update:expr) => {
+        match $app.try_write_config($update) {
+            Ok(config) => config,
+            Err(message) => return err(StatusCode::BAD_REQUEST, &message),
+        }
+    };
+}
 
 pub(crate) fn ok<T: serde::Serialize>(v: T) -> Response {
     (StatusCode::OK, Json(v)).into_response()
@@ -121,7 +130,7 @@ pub async fn create_provider(
     if input.name.trim().is_empty() || input.base_url.trim().is_empty() {
         return err(StatusCode::BAD_REQUEST, "name and base_url are required");
     }
-    let cfg = app.write_config(|c| {
+    let cfg = write_config!(&app, |c| {
         c.providers.push(Provider {
             id: crate::new_id(),
             name: input.name.trim().to_string(),
@@ -172,7 +181,7 @@ pub async fn update_provider(
     }
     drop(cur);
     let mut found = false;
-    let cfg = app.write_config(|c| {
+    let cfg = write_config!(&app, |c| {
         if let Some(p) = c.providers.iter_mut().find(|p| p.id == id) {
             p.name = input.name.trim().to_string();
             p.base_url = input.base_url.trim().trim_end_matches('/').to_string();
@@ -216,7 +225,7 @@ pub async fn set_rate_limits(
     Path(id): Path<String>,
     Json(input): Json<RateLimitInput>,
 ) -> Response {
-    let cfg = app.write_config(|c| {
+    let cfg = write_config!(&app, |c| {
         if let Some(p) = c.providers.iter_mut().find(|p| p.id == id) {
             p.rpm_limit = input.rpm_limit;
             p.tpm_limit = input.tpm_limit;
@@ -235,8 +244,14 @@ pub async fn delete_provider(
     State(app): State<std::sync::Arc<App>>,
     Path(id): Path<String>,
 ) -> Response {
+    if let Some(gateway) = app.gateway_owner() {
+        let canonical = gateway.config_snapshot();
+        if canonical.providers.iter().find(|p| p.id == id).map(|p| !p.keys.is_empty()).unwrap_or(false) {
+            return err(StatusCode::BAD_REQUEST, "remove or transfer all provider keys before deleting the shared provider");
+        }
+    }
     let mut found = false;
-    let cfg = app.write_config(|c| {
+    let cfg = write_config!(&app, |c| {
         let before = c.providers.len();
         c.providers.retain(|p| p.id != id);
         found = c.providers.len() < before;
@@ -279,12 +294,13 @@ pub async fn add_key(
         return err(StatusCode::BAD_REQUEST, "key is required");
     }
     let mut found = false;
-    let cfg = app.write_config(|c| {
+    let cfg = write_config!(&app, |c| {
         if let Some(p) = c.providers.iter_mut().find(|p| p.id == id) {
             p.keys.push(ApiKey {
                 id: crate::new_id(),
                 key: input.key.trim().to_string(),
                 display_name: input.display_name.trim().to_string(),
+                pool_id: app.pool_id.clone(),
                 cooldown_secs: input.cooldown_secs,
                 seed_rpm: input.seed_rpm,
                 seed_tpm: input.seed_tpm,
@@ -307,7 +323,7 @@ pub async fn delete_key(
     Path((id, key_id)): Path<(String, String)>,
 ) -> Response {
     let mut found = false;
-    let cfg = app.write_config(|c| {
+    let cfg = write_config!(&app, |c| {
         if let Some(p) = c.providers.iter_mut().find(|p| p.id == id) {
             let before = p.keys.len();
             p.keys.retain(|k| k.id != key_id);
@@ -355,7 +371,7 @@ pub async fn update_key_seed(
     Json(input): Json<KeySeedInput>,
 ) -> Response {
     let mut found = false;
-    let cfg = app.write_config(|c| {
+    let cfg = write_config!(&app, |c| {
         if let Some(p) = c.providers.iter_mut().find(|p| p.id == id) {
             if let Some(k) = p.keys.iter_mut().find(|k| k.id == key_id) {
                 if let Some(name) = &input.display_name {
@@ -421,7 +437,7 @@ pub async fn add_model(
         return err(StatusCode::BAD_REQUEST, "model id is required");
     }
     let mut result: Result<(), String> = Ok(());
-    let cfg = app.write_config(|c| {
+    let cfg = write_config!(&app, |c| {
         if let Some(p) = c.providers.iter_mut().find(|p| p.id == id) {
             if p.models.iter().any(|m| m.id == mid) {
                 result = Err(format!("model `{mid}` already exists on provider `{}`", p.name));
@@ -441,7 +457,7 @@ pub async fn delete_model(
     Path((id, model_id)): Path<(String, String)>,
 ) -> Response {
     let mut found = false;
-    let cfg = app.write_config(|c| {
+    let cfg = write_config!(&app, |c| {
         if let Some(p) = c.providers.iter_mut().find(|p| p.id == id) {
             let before = p.models.len();
             p.models.retain(|m| m.id != model_id);
@@ -460,7 +476,7 @@ pub async fn toggle_model(
     Path((id, model_id)): Path<(String, String)>,
 ) -> Response {
     let mut found = false;
-    let cfg = app.write_config(|c| {
+    let cfg = write_config!(&app, |c| {
         if let Some(p) = c.providers.iter_mut().find(|p| p.id == id) {
             if let Some(m) = p.models.iter_mut().find(|m| m.id == model_id) {
                 m.enabled = !m.enabled;
@@ -552,7 +568,7 @@ pub async fn import_models(
         return err(StatusCode::BAD_REQUEST, "models list is empty");
     }
     let mut imported = 0usize;
-    let cfg = app.write_config(|c| {
+    let cfg = write_config!(&app, |c| {
         if let Some(p) = c.providers.iter_mut().find(|p| p.id == id) {
             for mid in incoming {
                 if !p.models.iter().any(|m| m.id == mid) {
@@ -578,7 +594,7 @@ pub async fn set_model_images(
     Path((id, model_id)): Path<(String, String)>,
     Json(input): Json<ImagesInput>,
 ) -> Response {
-    let cfg = app.write_config(|c| {
+    let cfg = write_config!(&app, |c| {
         if let Some(p) = c.providers.iter_mut().find(|p| p.id == id) {
             if let Some(m) = p.models.iter_mut().find(|m| m.id == model_id) {
                 m.supports_images = input.supports_images;
@@ -595,8 +611,6 @@ pub struct SettingsInput {
     pub default_cooldown_secs: u64,
     #[serde(default)]
     pub max_hold_secs: Option<u64>,
-    pub auth: AuthSettings,
-    pub api_port: u16,
     pub ui_port: u16,
     /// Console theme id. None = keep current (lets old clients PUT without it).
     #[serde(default)]
@@ -669,13 +683,11 @@ pub async fn update_settings(
         return err(StatusCode::BAD_REQUEST, &e);
     }
     drop(cur);
-    let cfg = app.write_config(|c| {
+    let cfg = write_config!(&app, |c| {
         c.default_cooldown_secs = input.default_cooldown_secs.max(1);
         if let Some(h) = input.max_hold_secs {
             c.max_hold_secs = h;
         }
-        c.auth = input.auth;
-        c.api_port = input.api_port;
         c.ui_port = input.ui_port;
         if let Some(t) = input.theme {
             c.theme = if t.trim().is_empty() { None } else { Some(t) };
@@ -756,9 +768,16 @@ pub async fn import_config(
     State(app): State<std::sync::Arc<App>>,
     Json(input): Json<ImportConfigInput>,
 ) -> Response {
-    // Parse the raw JSON as a Value first so we can extract the `stats` sub-field
-    // (Config::parse_str deserializes into Config, which has no `stats` field, so
-    // the stats are silently dropped — we catch them here).
+    if let Some(gateway) = app.gateway_owner() {
+        return match gateway.import_config(&input.content) {
+            Ok(()) => ok(app.read_config()),
+            Err(message) => err(StatusCode::BAD_REQUEST, &message),
+        };
+    }
+    // Standalone App instances are used by focused handler tests. Keep the
+    // legacy import path for these instances; production requests delegate to
+    // Gateway so other pools and shared state are validated and merged safely.
+    // Parse raw JSON to preserve the optional stats payload.
     let raw_value: serde_json::Value = match serde_json::from_str(&input.content) {
         Ok(v) => v,
         Err(e) => return err(StatusCode::BAD_REQUEST, &format!("invalid JSON: {e}")),
@@ -767,38 +786,28 @@ pub async fn import_config(
         Ok(c) => c,
         Err(e) => return err(StatusCode::BAD_REQUEST, &e.to_string()),
     };
-    // Atomic swap under the write lock, then persist the new file to disk.
     {
         let mut cur = app.config.write().unwrap();
         *cur = cfg.clone();
     }
-    // If the imported file has a `stats` field, adopt it (replace current stats).
-    // Lenient: if the stats field is absent or malformed, keep current stats.
     if let Some(stats_val) = raw_value.get("stats") {
         if let Ok(imported_stats) = serde_json::from_value::<crate::stats::Stats>(stats_val.clone()) {
             let mut cur = app.stats.lock().unwrap();
             *cur = imported_stats;
         }
     }
-    // save_all persists the merged gateway.json (new config + adopted stats).
     if !app.save_all() {
         return err(
             StatusCode::INTERNAL_SERVER_ERROR,
-            &"imported in memory but failed to persist gateway.json",
+            "imported in memory but failed to persist gateway.json",
         );
     }
-    // The config was swapped outside write_config, so the proxy client cache
-    // must be rebuilt by hand (write_config normally does this on change).
     app.rebuild_clients();
     ok(cfg)
 }
 
-/// POST /api/config/import-legacy — selective merge for migrating a pre-UI-refactor
-/// gateway config into the current one. Parses the imported config (lenient — serde
-/// defaults fill the new fields the old config lacks), then adopts ONLY its
-/// `providers` (which carry keys + models). The current global settings
-/// (ports/auth/cooldown/strategy/model_groups/currency_rates) are kept
-/// untouched — only provider data is replaced.
+/// gateway config into the current pool's view. The Gateway merge preserves all
+/// other pools' keys; imported legacy keys are assigned to the selected pool.
 pub async fn import_legacy_config(
     State(app): State<std::sync::Arc<App>>,
     Json(input): Json<ImportConfigInput>,
@@ -807,8 +816,14 @@ pub async fn import_legacy_config(
         Ok(c) => c,
         Err(e) => return err(StatusCode::BAD_REQUEST, &e.to_string()),
     };
-    let snapshot = app.write_config(|c| {
-        c.providers = parsed.providers;
+    let mut providers = parsed.providers;
+    for provider in &mut providers {
+        for key in &mut provider.keys {
+            key.pool_id = app.pool_id.clone();
+        }
+    }
+    let snapshot = write_config!(&app, |c| {
+        c.providers = providers;
     });
     ok(snapshot)
 }
@@ -932,7 +947,7 @@ pub async fn update_model_groups(
             }
         }
     }
-    let cfg = app.write_config(|c| {
+    let cfg = write_config!(&app, |c| {
         c.model_groups = input.groups;
     });
     ok(cfg)
@@ -1136,7 +1151,6 @@ pub async fn status(State(app): State<std::sync::Arc<App>>) -> Response {
         "upstream_total_timeout_secs": cfg.upstream_total_timeout_secs,
         "proxy_mode": cfg.proxy_mode,
         "proxy_url": cfg.proxy_url,
-        "auth": cfg.auth,
         "api_port": api_port,
         "ui_port": ui_port,
         "theme": cfg.theme,

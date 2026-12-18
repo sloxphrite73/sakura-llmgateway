@@ -35,8 +35,122 @@ impl Protocol {
 }
 
 // ---------------------------------------------------------------------------
-// Requests: Anthropic -> OpenAI
+// OpenAI Responses API <-> internal Chat Completions representation
 // ---------------------------------------------------------------------------
+
+/// Convert the commonly used Responses request fields to the gateway's existing
+/// chat-completions pipeline. The gateway remains stateless: `previous_response_id`
+/// is rejected because no response store is maintained.
+pub fn responses_to_chat_request(r: &serde_json::Value) -> Result<serde_json::Value, String> {
+    if r.get("previous_response_id").is_some() {
+        return Err("previous_response_id is not supported; send the full input history".into());
+    }
+    let model = r.get("model").cloned().unwrap_or(serde_json::Value::Null);
+    let mut messages = Vec::new();
+    if let Some(instructions) = r.get("instructions").and_then(|v| v.as_str()) {
+        if !instructions.is_empty() { messages.push(serde_json::json!({"role":"system","content":instructions})); }
+    }
+    match r.get("input") {
+        Some(serde_json::Value::String(s)) => messages.push(serde_json::json!({"role":"user","content":s})),
+        Some(serde_json::Value::Array(items)) => {
+            for item in items {
+                let kind = item.get("type").and_then(|v| v.as_str()).unwrap_or("message");
+                match kind {
+                    "message" => {
+                        let role = item.get("role").and_then(|v| v.as_str()).unwrap_or("user");
+                        let content = item.get("content").cloned().unwrap_or(serde_json::Value::Null);
+                        let content = match content {
+                            serde_json::Value::Array(parts) => serde_json::Value::Array(parts.into_iter().map(|p| {
+                                match p.get("type").and_then(|v| v.as_str()).unwrap_or("input_text") {
+                                    "input_text" | "output_text" => serde_json::json!({"type":"text","text":p.get("text").cloned().unwrap_or(serde_json::Value::Null)}),
+                                    "input_image" => serde_json::json!({"type":"image_url","image_url":{"url":p.get("image_url").cloned().unwrap_or(serde_json::Value::Null)}}),
+                                    _ => p,
+                                }
+                            }).collect()),
+                            other => other,
+                        };
+                        messages.push(serde_json::json!({"role":role,"content":content}));
+                    }
+                    "function_call" => messages.push(serde_json::json!({"role":"assistant","content":null,"tool_calls":[{"id":item.get("call_id"),"type":"function","function":{"name":item.get("name"),"arguments":item.get("arguments").and_then(|v|v.as_str()).unwrap_or("{}")}}]})),
+                    "function_call_output" => messages.push(serde_json::json!({"role":"tool","tool_call_id":item.get("call_id"),"content":item.get("output")})),
+                    _ => return Err(format!("unsupported Responses input item type `{kind}`")),
+                }
+            }
+        }
+        _ => return Err("input must be a string or an array".into()),
+    }
+    let mut out = serde_json::json!({"model":model,"messages":messages});
+    for (from, to) in [("temperature","temperature"),("top_p","top_p"),("stream","stream"),("max_output_tokens","max_tokens"),("frequency_penalty","frequency_penalty"),("presence_penalty","presence_penalty"),("stop","stop"),("metadata","metadata")] {
+        if let Some(value) = r.get(from) { out[to] = value.clone(); }
+    }
+    if let Some(tools) = r.get("tools").and_then(|v| v.as_array()) {
+        let mut mapped = Vec::new();
+        for tool in tools {
+            match tool.get("type").and_then(|v| v.as_str()).unwrap_or("function") {
+                "function" => mapped.push(serde_json::json!({"type":"function","function":{
+                    "name":tool.get("name"),"description":tool.get("description"),
+                    "parameters":tool.get("parameters").cloned().unwrap_or(serde_json::json!({"type":"object"})),
+                    "strict":tool.get("strict")
+                }})),
+                other => return Err(format!("unsupported Responses tool type `{other}`")),
+            }
+        }
+        out["tools"] = serde_json::Value::Array(mapped);
+    }
+    if let Some(choice) = r.get("tool_choice") {
+        let mapped = match choice.as_str() {
+            Some("auto" | "none" | "required") => choice.clone(),
+            _ if choice.get("type").and_then(|v| v.as_str()) == Some("function") => serde_json::json!({
+                "type":"function","function":{"name":choice.get("name")}
+            }),
+            _ => choice.clone(),
+        };
+        out["tool_choice"] = mapped;
+    }
+    if let Some(format) = r.pointer("/text/format") {
+        if format.get("type").and_then(|v| v.as_str()) == Some("json_object") {
+            out["response_format"] = serde_json::json!({"type":"json_object"});
+        } else if format.get("type").and_then(|v| v.as_str()) == Some("json_schema") {
+            out["response_format"] = serde_json::json!({"type":"json_schema","json_schema":{
+                "name":format.get("name"),"schema":format.get("schema"),"strict":format.get("strict")
+            }});
+        }
+    }
+    Ok(out)
+}
+
+/// Map a non-stream chat completion to an OpenAI Responses output object.
+pub fn chat_to_responses_output(c: &serde_json::Value, requested_model: &str) -> serde_json::Value {
+    let choice = c.pointer("/choices/0").unwrap_or(&serde_json::Value::Null);
+    let message = choice.get("message").unwrap_or(&serde_json::Value::Null);
+    let mut output = Vec::new();
+    let mut text = String::new();
+    if let Some(content) = message.get("content").and_then(|v| v.as_str()) {
+        text = content.to_string();
+        output.push(serde_json::json!({"id":"msg_0","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":content,"annotations":[]}]}));
+    }
+    if let Some(calls) = message.get("tool_calls").and_then(|v| v.as_array()) {
+        for call in calls {
+            output.push(serde_json::json!({"id":call.get("id"),"type":"function_call","status":"completed","call_id":call.get("id"),"name":call.pointer("/function/name"),"arguments":call.pointer("/function/arguments").and_then(|v|v.as_str()).unwrap_or("{}") }));
+        }
+    }
+    let finish = choice.get("finish_reason").and_then(|v| v.as_str()).unwrap_or("stop");
+    let status = if finish == "length" { "incomplete" } else { "completed" };
+    let usage = c.get("usage").map(|u| serde_json::json!({
+        "input_tokens":u.get("prompt_tokens").and_then(|v|v.as_u64()).unwrap_or(0),
+        "output_tokens":u.get("completion_tokens").and_then(|v|v.as_u64()).unwrap_or(0),
+        "total_tokens":u.get("total_tokens").and_then(|v|v.as_u64()).unwrap_or(0),
+    })).unwrap_or(serde_json::Value::Null);
+    let id = c.get("id").and_then(|v|v.as_str()).unwrap_or("chatcmpl");
+    let mut response = serde_json::json!({
+        "id":format!("resp_{id}"),"object":"response","created_at":c.get("created").and_then(|v|v.as_i64()).unwrap_or(0),
+        "status":status,"model":c.get("model").and_then(|v|v.as_str()).unwrap_or(requested_model),
+        "output":output,"output_text":text,"parallel_tool_calls":true,"tool_choice":"auto","usage":usage
+    });
+    if status == "incomplete" { response["incomplete_details"] = serde_json::json!({"reason":"max_output_tokens"}); }
+    response
+}
+
 
 /// Translate an Anthropic `/v1/messages` request body into an OpenAI
 /// `/v1/chat/completions` body. `max_tokens` (required in Anthropic) maps to
@@ -982,6 +1096,43 @@ pub fn extract_usage_partial(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn responses_request_maps_input_instructions_and_function_tools() {
+        let request = json!({
+            "model":"gpt-x","instructions":"be concise","input":[
+                {"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]},
+                {"type":"function_call","call_id":"call_1","name":"lookup","arguments":"{\"q\":1}"},
+                {"type":"function_call_output","call_id":"call_1","output":"42"}
+            ],"max_output_tokens":77,"stream":true,
+            "tools":[{"type":"function","name":"lookup","description":"find","parameters":{"type":"object"},"strict":true}]
+        });
+        let chat = responses_to_chat_request(&request).unwrap();
+        assert_eq!(chat["messages"][0], json!({"role":"system","content":"be concise"}));
+        assert_eq!(chat["messages"][1]["content"][0]["text"], "hello");
+        assert_eq!(chat["messages"][2]["role"], "assistant");
+        assert_eq!(chat["messages"][2]["tool_calls"][0]["id"], "call_1");
+        assert_eq!(chat["messages"][3]["role"], "tool");
+        assert_eq!(chat["messages"][3]["tool_call_id"], "call_1");
+        assert_eq!(chat["max_tokens"], 77);
+        assert_eq!(chat["tools"][0]["function"]["name"], "lookup");
+    }
+
+    #[test]
+    fn responses_rejects_server_stateful_previous_response_id() {
+        let req = json!({"model":"gpt-x","previous_response_id":"resp_1","input":"hello"});
+        assert!(responses_to_chat_request(&req).unwrap_err().contains("previous_response_id"));
+    }
+
+    #[test]
+    fn chat_completion_maps_to_responses_shape() {
+        let chat = json!({"id":"chatcmpl_1","created":123,"model":"gpt-x","choices":[{"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}});
+        let response = chat_to_responses_output(&chat, "fallback");
+        assert_eq!(response["object"], "response");
+        assert_eq!(response["status"], "completed");
+        assert_eq!(response["output"][0]["content"][0]["text"], "hello");
+        assert_eq!(response["usage"]["total_tokens"], 5);
+    }
 
     // --- extract_usage_partial: streaming usage regression ( Anthropic splits
     // usage across message_start / message_delta; OpenAI needs include_usage ) ---

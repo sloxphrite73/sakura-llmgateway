@@ -23,8 +23,8 @@ const TABS: { id: TabId; label: string }[] = [
 ];
 
 export function App() {
-  const { state, derived, ui, setTab, setLang, setTheme } = useApp();
-  const { status, themes, themeId } = state.data;
+  const { state, derived, ui, setTab, setLang, setTheme, setActivePool } = useApp();
+  const { status, themes, themeId, pools } = state.data;
   const { keys } = derived;
   const [msg, setMsg] = useState<{ text: string; show: boolean }>({ text: '', show: false });
   const msgTimer = useRef<number | undefined>(undefined);
@@ -70,8 +70,16 @@ export function App() {
           Sakura LLM Gateway<span className="sub">{t('控制台')}</span>
         </div>
         <div className="spacer"></div>
+        {pools.length > 0 ? (
+          <label className="pool-top-select" style={{ display: 'flex', alignItems: 'center', gap: '.4rem' }}>
+            <span className="muted">{t('当前池')}</span>
+            <select aria-label={t('当前池')} value={state.ui.activePool || pools[0].id} onChange={e => setActivePool(e.target.value)}>
+              {pools.map(p => <option key={p.id} value={p.id}>{p.name} · :{p.bound_port || p.api_port}</option>)}
+            </select>
+          </label>
+        ) : null}
         <div className="run-pill">
-          <span className="dot"></span>
+          <span className={'dot' + (pools.find(p => p.id === state.ui.activePool)?.enabled === false ? ' off' : '')}></span>
           <span>{t('运行中')}</span>{' '}
           <code>{status ? ':' + status.ui_port : ':8001'}</code>
         </div>
@@ -121,6 +129,14 @@ export function App() {
         </aside>
         {/* main */}
         <main className="main" tabIndex={0}>
+          {(() => {
+            const activePool = pools.find(p => p.id === state.ui.activePool);
+            if (!activePool) return null;
+            if (!activePool.enabled) return <div className="card card-pad" role="status">{t('当前池已停用，新请求将被拒绝')}</div>;
+            if (activePool.error) return <div className="card card-pad" role="alert" style={{ color: 'var(--color-feedback-error-text)' }}>{activePool.error}</div>;
+            if (state.data.poolsRestartRequired) return <div className="card card-pad" role="status">{t('池端口或池列表有待重启生效的变更')}</div>;
+            return null;
+          })()}
           {status && state.ui.tab === 'stats' && <StatsView />}
           {status && state.ui.tab === 'providers' && <ProvidersView />}
           {status && state.ui.tab === 'models' && <ModelsView />}

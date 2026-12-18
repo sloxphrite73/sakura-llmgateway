@@ -4,7 +4,7 @@
    cooldown hits 0 the store's tick triggers one debounced refreshAkStatus. */
 
 import React, { useRef, useState } from 'react';
-import { api, copyText } from '../api';
+import { api, copyText, getActivePool } from '../api';
 import { Icon } from '../components/Icon';
 import { t, tp } from '../i18n';
 import { toast } from '../toast';
@@ -122,10 +122,22 @@ export function ApiKeysView() {
 }
 
 function KeyRow({ k, cd, pname }: { k: UiKey; cd: number; pname: (id: string) => string }) {
-  const { refresh, findRealKey, ui } = useApp();
+  const { state, refresh, findRealKey, ui } = useApp();
   // shown: real key text while revealed; survives re-renders (row keyed by kid).
   const [shown, setShown] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [targetPool, setTargetPool] = useState('');
+  const destinations = state.data.pools.filter(p => p.id !== state.ui.activePool);
+  const transfer = async () => {
+    if (!targetPool) return;
+    const target = state.data.pools.find(p => p.id === targetPool);
+    if (!confirm(tp('将 Key 转移到池 {name}？冷却状态将重置。', { name: target?.name || targetPool }))) return;
+    try {
+      await api('POST', '/api/keys/' + encodeURIComponent(k.kid) + '/transfer', { pool_id: targetPool });
+      await refresh();
+      toast(t('Key 已转移'));
+    } catch (e) { toast(t('失败: ') + (e as Error).message); }
+  };
 
   const akShow = async () => {
     if (shown != null) { setShown(null); return; }
@@ -174,7 +186,14 @@ function KeyRow({ k, cd, pname }: { k: UiKey; cd: number; pname: (id: string) =>
       <td data-label={t('操作')} className="ak-actions">
         <button className="small" type="button" onClick={akShow}>{shown != null ? t('隐藏') : t('显示')}</button>
         <button className="small" type="button" onClick={akCopy}>{copied ? t('已复制') : t('复制')}</button>
-        <button className="small" type="button" onClick={() => openEdit(k, ui, findRealKey)}>{t('编辑')}</button>
+        <button className="small" type="button" onClick={() => openEdit(k, ui, findRealKey, state.ui.activePool)}>{t('编辑')}</button>
+        {destinations.length > 0 ? <>
+          <select className="small" aria-label={t('转移到池')} value={targetPool} onChange={e => setTargetPool(e.target.value)}>
+            <option value="">{t('转移到池')}</option>
+            {destinations.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+          </select>
+          <button className="small" type="button" disabled={!targetPool} onClick={transfer}>{t('转移')}</button>
+        </> : null}
         <button
           className="small"
           type="button"
@@ -190,12 +209,13 @@ async function openEdit(
   k: UiKey,
   ui: (p: { akEdit: string | null; akEditKey: string | null }) => void,
   findRealKey: (id: string) => Promise<string | null>,
+  ownerPool: string,
 ) {
   ui({ akEdit: k.kid, akEditKey: '' });
   // 打开后异步取回 Key 本体填入（导出接口拿全量，幂等只读）
   try {
     const real = await findRealKey(k.kid);
-    if (real) ui({ akEdit: k.kid, akEditKey: real });
+    if (real && ownerPool === getActivePool()) ui({ akEdit: k.kid, akEditKey: real });
   } catch (_) { /* ignore */ }
 }
 

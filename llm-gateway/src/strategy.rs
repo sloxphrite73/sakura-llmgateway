@@ -278,12 +278,22 @@ pub fn build_candidates(cfg: &Config, client_model: &str) -> Result<CandidateSet
         // K's capacity estimate: the key's own seed_rpm wins (per-key truth);
         // else split the provider's rpm_limit evenly across its keys (coarse
         // approximation — documented); else unknown (None → neutral headroom).
-        let shared_capacity = provider
-            .rpm_limit
-            .map(|l| l / (provider.keys.len() as u32).max(1));
-        let shared_tpm_capacity = provider
-            .tpm_limit
-            .map(|l| l / (provider.keys.len() as u32).max(1));
+        let shared_capacity = provider.rpm_limit.map(|l| {
+            l / (cfg
+                .provider_key_counts
+                .get(&provider.id)
+                .copied()
+                .unwrap_or(provider.keys.len())
+                .max(1) as u32)
+        });
+        let shared_tpm_capacity = provider.tpm_limit.map(|l| {
+            l / (cfg
+                .provider_key_counts
+                .get(&provider.id)
+                .copied()
+                .unwrap_or(provider.keys.len())
+                .max(1) as u32)
+        });
         for k in &provider.keys {
             rows.push(Row {
                 provider_id: pid.clone(),
@@ -801,6 +811,7 @@ mod tests {
             id: id.into(),
             key: format!("sk-{id}"),
             display_name: String::new(),
+            pool_id: "default".into(),
             cooldown_secs: None,
             seed_rpm: None,
             seed_tpm: None,
@@ -952,6 +963,7 @@ mod tests {
             id: "s1".into(),
             key: "sk-s1".into(),
             display_name: String::new(),
+            pool_id: "default".into(),
             cooldown_secs: None,
             seed_rpm: Some(60),
             seed_tpm: Some(240_000),
@@ -1014,6 +1026,19 @@ mod tests {
         let a2 = set.rows.iter().find(|r| r.api_key_id == "a2").unwrap();
         assert_eq!(a1.capacity_rpm, Some(7), "seed_rpm wins");
         assert_eq!(a2.capacity_rpm, Some(50), "rpm_limit 100 / 2 keys = 50");
+    }
+
+    #[test]
+    fn projected_pool_uses_global_provider_key_count_for_shared_capacity() {
+        let mut cfg = cfg_two_providers();
+        let pa = cfg.providers.iter_mut().find(|p| p.id == "pa").unwrap();
+        pa.rpm_limit = Some(120);
+        pa.keys[1].pool_id = "other".into();
+        cfg.normalize_pools();
+        let view = cfg.for_pool("default").unwrap();
+        assert_eq!(view.providers.iter().find(|p| p.id == "pa").unwrap().keys.len(), 1);
+        let set = build_candidates(&view, "pa/gpt-4o").unwrap();
+        assert_eq!(set.rows[0].capacity_rpm, Some(60));
     }
 
     #[test]

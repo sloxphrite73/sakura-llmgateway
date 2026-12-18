@@ -99,35 +99,6 @@ fn error_response_with_retry(
     resp
 }
 
-/// Gateway-level auth. Accepts the token from `Authorization: Bearer <t>` or —
-/// for Anthropic clients (Claude Code etc.) — from `x-api-key: <t>`.
-fn extract_auth_token(headers: &HeaderMap) -> String {
-    if let Some(v) = headers.get(axum::http::header::AUTHORIZATION) {
-        if let Ok(s) = v.to_str() {
-            if let Some(t) = s.strip_prefix("Bearer ") {
-                return t.to_string();
-            }
-        }
-    }
-    headers
-        .get("x-api-key")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string()
-}
-
-fn check_auth(app: &App, headers: &HeaderMap) -> Result<(), Response> {
-    let cfg = app.read_config();
-    if !cfg.auth.enabled {
-        return Ok(());
-    }
-    let token = extract_auth_token(headers);
-    if !token.is_empty() && cfg.auth.keys.iter().any(|k| k == &token) {
-        return Ok(());
-    }
-    Err(error_response(StatusCode::UNAUTHORIZED, "invalid or missing gateway API key".into()))
-}
-
 // ---------------------------------------------------------------------------
 // Shared upstream-call plumbing
 // ---------------------------------------------------------------------------
@@ -162,6 +133,25 @@ pub(crate) fn apply_upstream_auth(
             .header("x-api-key", key)
             .header("anthropic-version", "2023-06-01"),
     }
+}
+
+/// Acquire shared provider capacity before each actual upstream request. Standalone
+/// Apps (unit tests / mock) have no Gateway and preserve the legacy behavior.
+async fn acquire_provider_quota(
+    app: &App,
+    provider_id: &str,
+    estimated_tokens: u64,
+    timeout_secs: u64,
+) -> Result<(), String> {
+    let Some(gateway) = app.gateway_owner() else {
+        return Ok(());
+    };
+    tokio::time::timeout(
+        Duration::from_secs(timeout_secs.max(1)),
+        gateway.acquire_provider_quota(provider_id, estimated_tokens),
+    )
+    .await
+    .map_err(|_| "timed out waiting for shared provider quota".to_string())?
 }
 
 /// One upstream chat call with the given key. Returns the raw reqwest response.
@@ -255,12 +245,8 @@ impl UpstreamBody {
 /// POST /v1/chat/completions
 pub async fn chat_completions(
     State(app): State<Arc<App>>,
-    headers: HeaderMap,
     axum::Json(body): axum::Json<serde_json::Value>,
 ) -> Response {
-    if let Err(resp) = check_auth(&app, &headers) {
-        return resp;
-    }
     forward(
         app,
         body,
@@ -273,18 +259,131 @@ pub async fn chat_completions(
 }
 
 // ---------------------------------------------------------------------------
-// POST /v1/messages (+ count_tokens)
+// POST /v1/responses — OpenAI Responses facade over the shared chat pipeline
 // ---------------------------------------------------------------------------
+
+pub async fn openai_responses(
+    State(app): State<Arc<App>>,
+    axum::Json(body): axum::Json<serde_json::Value>,
+) -> Response {
+    let chat_request = match protocol::responses_to_chat_request(&body) {
+        Ok(value) => value,
+        Err(reason) => return error_response(StatusCode::BAD_REQUEST, reason),
+    };
+    let model = body.get("model").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let streaming = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+    if streaming && body.get("tools").and_then(|v| v.as_array()).map_or(false, |v| !v.is_empty()) {
+        return error_response(StatusCode::BAD_REQUEST, "streaming Responses function tools are not supported yet".into());
+    }
+    let response = forward(
+        app,
+        chat_request,
+        Protocol::OpenAi,
+        |app, headers, body, provider_id, key_id, client_model, is_stream, est_in, ttfb_ms| {
+            finish_openai(app, headers, body, provider_id, key_id, client_model, is_stream, est_in, ttfb_ms)
+        },
+    ).await;
+    if !response.status().is_success() { return response; }
+    if streaming { return responses_stream_response(response); }
+    let (mut parts, body) = response.into_parts();
+    let bytes = match axum::body::to_bytes(body, usize::MAX).await {
+        Ok(bytes) => bytes,
+        Err(e) => return error_response(StatusCode::BAD_GATEWAY, format!("failed reading upstream response: {e}")),
+    };
+    let chat: serde_json::Value = match serde_json::from_slice(&bytes) {
+        Ok(value) => value,
+        Err(_) => return error_response(StatusCode::BAD_GATEWAY, "upstream returned non-JSON body".into()),
+    };
+    let output = protocol::chat_to_responses_output(&chat, &model);
+    parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+    parts.headers.insert(axum::http::header::CONTENT_TYPE, axum::http::HeaderValue::from_static("application/json"));
+    Response::from_parts(parts, Body::from(serde_json::to_vec(&output).unwrap_or_default()))
+}
+
+fn response_event(event: &str, value: &serde_json::Value) -> String {
+    format!("event: {event}\ndata: {}\n\n", serde_json::to_string(value).unwrap_or_else(|_| "{}".into()))
+}
+
+fn responses_stream_response(response: Response) -> Response {
+    use futures_util::StreamExt;
+    let (mut parts, body) = response.into_parts();
+    let mut carry = Vec::<u8>::new();
+    let mut started = false;
+    let mut finished = false;
+    let mut response_id = String::new();
+    let mut model = String::new();
+    let mut created = 0i64;
+    let mut text = String::new();
+    let mut input_tokens = 0u64;
+    let mut output_tokens = 0u64;
+    let stream = body.into_data_stream().map(move |item| {
+        let chunk = match item {
+            Ok(bytes) => bytes,
+            Err(e) => return Ok::<_, std::io::Error>(axum::body::Bytes::from(response_event("error", &serde_json::json!({"type":"error","error":{"message":e.to_string()}})))),
+        };
+        carry.extend_from_slice(&chunk);
+        let mut out = String::new();
+        while let Some((pos, sep)) = carry.windows(4).position(|w| w == b"\r\n\r\n").map(|p| (p, 4))
+            .or_else(|| carry.windows(2).position(|w| w == b"\n\n").map(|p| (p, 2))) {
+            let end = pos + sep;
+            let event = String::from_utf8_lossy(&carry[..end]).into_owned();
+            carry.drain(..end);
+            let data = event.lines().find_map(|line| line.strip_prefix("data:").map(str::trim)).unwrap_or("");
+            if data.is_empty() { continue; }
+            if data == "[DONE]" {
+                if !finished {
+                    if !started {
+                        started = true;
+                        response_id = format!("resp_{}", uuid::Uuid::new_v4().simple());
+                        out.push_str(&response_event("response.created", &serde_json::json!({"type":"response.created","response":{"id":response_id,"object":"response","status":"in_progress","model":model}})));
+                    }
+                    let completed = serde_json::json!({"id":response_id,"object":"response","created_at":created,"status":"completed","model":model,"output":[{"id":"msg_0","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":text,"annotations":[]}]}],"output_text":text,"usage":{"input_tokens":input_tokens,"output_tokens":output_tokens,"total_tokens":input_tokens+output_tokens}});
+                    out.push_str(&response_event("response.output_text.done", &serde_json::json!({"type":"response.output_text.done","output_index":0,"content_index":0,"text":text})));
+                    out.push_str(&response_event("response.content_part.done", &serde_json::json!({"type":"response.content_part.done","item_id":"msg_0","output_index":0,"content_index":0,"part":{"type":"output_text","text":text,"annotations":[]}})));
+                    out.push_str(&response_event("response.output_item.done", &serde_json::json!({"type":"response.output_item.done","output_index":0,"item":{"id":"msg_0","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":text,"annotations":[]}]}})));
+                    out.push_str(&response_event("response.completed", &serde_json::json!({"type":"response.completed","response":completed})));
+                    finished = true;
+                }
+                continue;
+            }
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(data) else { continue; };
+            if !started {
+                started = true;
+                response_id = value.get("id").and_then(|v|v.as_str()).map(|id|format!("resp_{id}")).unwrap_or_else(||format!("resp_{}",uuid::Uuid::new_v4().simple()));
+                model = value.get("model").and_then(|v|v.as_str()).unwrap_or("unknown").to_string();
+                created = value.get("created").and_then(|v|v.as_i64()).unwrap_or(0);
+                let initial = serde_json::json!({"id":response_id,"object":"response","created_at":created,"status":"in_progress","model":model,"output":[],"output_text":""});
+                out.push_str(&response_event("response.created", &serde_json::json!({"type":"response.created","response":initial})));
+                out.push_str(&response_event("response.in_progress", &serde_json::json!({"type":"response.in_progress","response":initial})));
+            }
+            if let Some(delta) = value.pointer("/choices/0/delta/content").and_then(|v|v.as_str()) {
+                if !delta.is_empty() {
+                    if text.is_empty() {
+                        out.push_str(&response_event("response.output_item.added", &serde_json::json!({"type":"response.output_item.added","output_index":0,"item":{"id":"msg_0","type":"message","status":"in_progress","role":"assistant","content":[]}})));
+                        out.push_str(&response_event("response.content_part.added", &serde_json::json!({"type":"response.content_part.added","item_id":"msg_0","output_index":0,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}})));
+                    }
+                    text.push_str(delta);
+                    out.push_str(&response_event("response.output_text.delta", &serde_json::json!({"type":"response.output_text.delta","item_id":"msg_0","output_index":0,"content_index":0,"delta":delta})));
+                }
+            }
+            if let Some(usage) = value.get("usage") {
+                input_tokens = usage.get("prompt_tokens").and_then(|v|v.as_u64()).unwrap_or(input_tokens);
+                output_tokens = usage.get("completion_tokens").and_then(|v|v.as_u64()).unwrap_or(output_tokens);
+            }
+        }
+        Ok(axum::body::Bytes::from(out))
+    });
+    parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+    parts.headers.insert(axum::http::header::CONTENT_TYPE, axum::http::HeaderValue::from_static("text/event-stream"));
+    Response::from_parts(parts, Body::from_stream(stream))
+}
+
 
 /// POST /v1/messages — Anthropic Messages inbound.
 pub async fn anthropic_messages(
     State(app): State<Arc<App>>,
-    headers: HeaderMap,
     axum::Json(body): axum::Json<serde_json::Value>,
 ) -> Response {
-    if let Err(resp) = check_auth(&app, &headers) {
-        return resp;
-    }
     forward(
         app,
         body,
@@ -300,12 +399,8 @@ pub async fn anthropic_messages(
 /// Anthropic; local estimate otherwise (never 404: Claude Code depends on this).
 pub async fn anthropic_count_tokens(
     State(app): State<Arc<App>>,
-    headers: HeaderMap,
     axum::Json(body): axum::Json<serde_json::Value>,
 ) -> Response {
-    if let Err(resp) = check_auth(&app, &headers) {
-        return resp;
-    }
     let client_model = body.get("model").and_then(|m| m.as_str()).unwrap_or("").to_string();
     let cfg = app.read_config();
     let (provider_id, upstream_model) = match cfg.resolve_model(&client_model) {
@@ -338,6 +433,10 @@ pub async fn anthropic_count_tokens(
             } else {
                 format!("{base}/v1/messages/count_tokens")
             };
+            let quota_tokens = protocol::estimate_tokens_anthropic_request(&req) as u64;
+            if let Err(reason) = acquire_provider_quota(&app, &provider_id, quota_tokens, 30).await {
+                return error_response_for(StatusCode::GATEWAY_TIMEOUT, reason, Protocol::Anthropic);
+            }
             let builder = apply_upstream_auth(
                 app.client_for_provider(&provider)
                     .post(&url)
@@ -635,6 +734,18 @@ where
         // response headers". A huge ttfb means the provider queued us; a small
         // ttfb with a huge total means it was slow streaming. Logged per request
         // so "who made us wait" is answerable from the log file.
+        let quota_timeout = cfg.upstream_total_timeout_secs.max(1);
+        if let Err(reason) =
+            acquire_provider_quota(&app, &row.provider_id, est_in_tokens, quota_timeout).await
+        {
+            app.record_stat(
+                false,
+                Some(&row.api_key_id),
+                &row.provider_id,
+                &row.upstream_model,
+            );
+            return error_response_for(StatusCode::GATEWAY_TIMEOUT, reason, inbound);
+        }
         let t_upstream = std::time::Instant::now();
         let resp = call_upstream(&app, &provider, &row.key_secret, &url, &upstream_payload).await;
         let ttfb_ms = t_upstream.elapsed().as_millis() as u64;
@@ -831,6 +942,8 @@ enum HeadersOutcome {
         retry_after: Option<u64>,
         snippet: String,
     },
+    /// Shared provider quota could not be acquired within the request timeout.
+    Quota(String),
     /// Transport-level failure (connect/TLS/send/stall). In hedge mode a
     /// timeout here is a *candidate* failure, not a request failure — the
     /// other racing candidates are already past it — so it takes the
@@ -913,6 +1026,16 @@ async fn hedge_fire(
         }
     };
     let payload = build_upstream_payload(&inbound_body, inbound, &provider, &ctx.upstream_model);
+    let text = crate::tokenizer::payload_text(&payload);
+    let estimated_tokens = tokio::task::spawn_blocking(move || crate::tokenizer::count(&text))
+        .await
+        .unwrap_or(0);
+    let quota_timeout = cfg.upstream_total_timeout_secs.max(1);
+    if let Err(reason) =
+        acquire_provider_quota(&app, &ctx.provider_id, estimated_tokens, quota_timeout).await
+    {
+        return HeadersOutcome::Quota(reason);
+    }
     let url = upstream_chat_url(&provider.base_url, provider.protocol());
     let t0 = std::time::Instant::now();
     match call_upstream(&app, &provider, &ctx.key_secret, &url, &payload).await {
@@ -1233,6 +1356,14 @@ async fn hedge_dispatch(
                         hedge_abort_all(fires);
                         return Walk::Terminal(resp);
                     }
+                }
+                HeadersOutcome::Quota(reason) => {
+                    fires.remove(&fire);
+                    if pointer_owned {
+                        if let Some(slot) = cur_fire.get_mut(shard) { *slot = None; }
+                    }
+                    hedge_abort_all(fires);
+                    return Walk::Terminal(error_response_for(StatusCode::GATEWAY_TIMEOUT, reason, inbound));
                 }
                 HeadersOutcome::Transport { ctx, err } => {
                     fires.remove(&fire);
@@ -2260,11 +2391,7 @@ fn find_event_end(buf: &[u8]) -> Option<usize> {
 /// plus aliases. Providers with no managed models (unmanaged) contribute nothing.
 pub async fn list_models(
     State(app): State<Arc<App>>,
-    headers: HeaderMap,
 ) -> Response {
-    if let Err(resp) = check_auth(&app, &headers) {
-        return resp;
-    }
     let cfg = app.read_config();
 
     let mut out: Vec<serde_json::Value> = Vec::new();
@@ -2308,6 +2435,21 @@ pub async fn list_models(
 mod tests {
     use super::{is_quota_exhausted, lines_have_content, lines_have_token, scan_usage_lines, take_complete_lines, trim_tail};
     use crate::protocol::Protocol;
+
+    #[tokio::test]
+    async fn responses_stream_translates_split_crlf_chat_events() {
+        let first = axum::body::Bytes::from_static(b"data: {\"id\":\"chat_1\",\"created\":7,\"model\":\"gpt-x\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\r\n\r");
+        let second = axum::body::Bytes::from_static(b"\ndata: [DONE]\r\n\r\n");
+        let input = futures_util::stream::iter(vec![Ok::<_, std::io::Error>(first), Ok(second)]);
+        let response = axum::response::Response::new(axum::body::Body::from_stream(input));
+        let mapped = super::responses_stream_response(response);
+        let bytes = axum::body::to_bytes(mapped.into_body(), usize::MAX).await.unwrap();
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(text.contains("event: response.created"));
+        assert!(text.contains("event: response.output_text.delta"));
+        assert!(text.contains("\"delta\":\"hi\""));
+        assert!(text.contains("event: response.completed"));
+    }
 
     // --- a client closing the stream right after [DONE] must still be counted ---
     //

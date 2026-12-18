@@ -100,9 +100,7 @@ fn proxy_signature(
     )
 }
 
-/// Debounce window for learned-cooldown config writes (429 storms must not churn
-/// gateway.json). The dirty flag is checked by a background flusher task.
-pub(crate) const CONFIG_FLUSH_DEBOUNCE_MS: u64 = 10_000;
+
 
 /// Rolling window for the `success_rate` strategy sort attribute (spec §2.2).
 /// 5 min trades responsiveness for stability (a key isn't condemned by one bad minute).
@@ -206,6 +204,8 @@ pub(crate) struct PoolRuntime {
 
 pub struct App {
     pub config: std::sync::RwLock<Config>,
+    pub pool_id: String,
+    pub gateway: std::sync::RwLock<std::sync::Weak<crate::gateway::Gateway>>,
     pub pool: Mutex<PoolRuntime>,
     /// Proxy-aware upstream clients (auto / direct / per-URL manual), rebuilt
     /// when proxy-relevant config fields change — see `client_for_provider`.
@@ -221,8 +221,6 @@ pub struct App {
     /// gateway.json on startup. `save_all` deletes stats.json after the first
     /// successful merged write (so the stats land in gateway.json first).
     stats_migrated: std::sync::atomic::AtomicBool,
-    /// Set when learned-cooldown values changed and gateway.json needs a debounced flush.
-    config_dirty: Mutex<bool>,
     /// Free-provider catalog: session cache for a remote refresh (embedded catalog
     /// is compile-time and needs no state).
     pub catalog: crate::free_catalog::CatalogCache,
@@ -660,6 +658,7 @@ mod tests {
         let mut cfg = Config::default();
         let key = |id: &str| crate::config::ApiKey {
             id: id.into(), key: format!("sk-{id}"), display_name: String::new(),
+            pool_id: "default".into(),
             cooldown_secs: None,
             seed_rpm: None, seed_tpm: None, seed_success_rate: None,
             seed_avg_tftt_ms: None, seed_tps: None,
@@ -718,6 +717,7 @@ mod tests {
                 id: "k".into(),
                 key: "sk-x".into(),
                 display_name: String::new(),
+                pool_id: "default".into(),
                 cooldown_secs: per_key,
                 seed_rpm: None,
                 seed_tpm: None,
@@ -904,34 +904,46 @@ pub(crate) fn mask_key(k: &str) -> String {
     }
 }
 impl App {
+    #[cfg(test)]
     pub fn new(config: Config, config_path: std::path::PathBuf) -> Self {
-        // The proxy-aware client set is built from the startup config and
-        // rebuilt whenever a write changes the proxy signature (see
-        // write_config). The read timeout is baked into every client, so
-        // changing `upstream_read_timeout_secs` used to require a restart
-        // (the old single client was built here, once) — it is part of the
-        // signature and is now genuinely hot.
+        // Standalone constructor retained for unit tests and mock apps.
+        let stats_path = config_path.with_file_name("stats.json");
+        let (mut stats, migrated) = load_stats_merged(&config_path, &stats_path);
+        stats.prune(now_ms());
+        Self::new_inner(config, config_path, "default", stats, migrated)
+    }
+
+    /// Build an App from an already-filtered pool config and pool-local stats.
+    /// The Gateway owns persistence; this constructor never reads standalone stats.
+    pub fn new_for_pool(
+        config: Config,
+        config_path: std::path::PathBuf,
+        pool_id: &str,
+        mut stats: Stats,
+    ) -> Self {
+        stats.prune(now_ms());
+        Self::new_inner(config, config_path, pool_id, stats, false)
+    }
+
+    fn new_inner(
+        config: Config,
+        config_path: std::path::PathBuf,
+        pool_id: &str,
+        stats: Stats,
+        migrated: bool,
+    ) -> Self {
         let clients = std::sync::RwLock::new(build_cache(&config));
         let stats_path = config_path.with_file_name("stats.json");
-        // Stats now live inside gateway.json (under `stats`, merged with the config).
-        // Load from there; if absent (pre-merge gateway.json), migrate from the legacy
-        // standalone stats.json. The flag lets save_all delete stats.json after the
-        // first successful merged write (so the stats land in gateway.json first).
-        let (mut stats, migrated) = load_stats_merged(&config_path, &stats_path);
-        // Prune the 24h hourly histogram on startup: buckets older than 24h
-        // (from a previous session that was down for >24h) are removed, but
-        // recent buckets (e.g. 2pm data when restarting at 9pm) are kept —
-        // the sliding window continues across restarts.
-        stats.prune(now_ms());
         Self {
             config: std::sync::RwLock::new(config),
+            pool_id: pool_id.to_string(),
+            gateway: std::sync::RwLock::new(std::sync::Weak::new()),
             pool: Mutex::new(PoolRuntime::default()),
             clients,
             config_path,
             stats: Mutex::new(stats),
             stats_path,
             stats_migrated: std::sync::atomic::AtomicBool::new(migrated),
-            config_dirty: Mutex::new(false),
             catalog: crate::free_catalog::CatalogCache::new(),
             bound_api_port: std::sync::atomic::AtomicU16::new(0),
             bound_ui_port: std::sync::atomic::AtomicU16::new(0),
@@ -974,35 +986,46 @@ impl App {
         stats.add_tokens(tokens, key_id, provider_id, model, now_ms());
     }
 
-    /// Persist gateway.json (config + stats, with provider_metrics sampled from live
-    /// traffic). Called by the 5s flusher. save_all does the prune + the atomic write.
-    pub fn flush_stats(&self) {
-        self.save_all();
+    pub fn attach_gateway(&self, gateway: std::sync::Weak<crate::gateway::Gateway>) {
+        *self.gateway.write().unwrap() = gateway;
     }
 
-    /// If dirty and the debounce window has elapsed since `last_change`, write the
-    /// config. Returns true when a write happened. `last_change` is caller-tracked
-    /// because the flusher owns the timer.
-    pub fn flush_config_if_due(&self, last_change: &mut Option<std::time::Instant>) -> bool {
-        let mut dirty = self.config_dirty.lock().unwrap();
-        if !*dirty {
-            return false;
-        }
-        let due = match *last_change {
-            Some(t) => t.elapsed() >= Duration::from_millis(CONFIG_FLUSH_DEBOUNCE_MS),
-            None => true,
-        }; // never-marked = long overdue, write now
-        if due {
-            if self.save_all() {
-                *dirty = false;
-            }
-            *last_change = Some(Instant::now());
-        }
-        due
+    /// Clear all ephemeral state after a full configuration import.
+    pub fn reset_all_runtime(&self) {
+        *self.pool.lock().unwrap() = PoolRuntime::default();
+    }
+
+    /// Clear state scoped to a key moved between pools. Historical Stats remain
+    /// in the source pool; only live transient state in this App is removed.
+    pub fn reset_key_runtime(&self, key_id: &str) {
+        let mut pool = self.pool.lock().unwrap();
+        pool.cooling.remove(key_id);
+        pool.invalid.remove(key_id);
+        pool.last_error.remove(key_id);
+        pool.requests.remove(key_id);
+        pool.metrics.remove(key_id);
+    }
+
+    pub fn gateway_owner(&self) -> Option<std::sync::Arc<crate::gateway::Gateway>> {
+        self.gateway.read().unwrap().upgrade()
     }
 
     pub fn read_config(&self) -> Config {
         self.config.read().unwrap().clone()
+    }
+
+    /// Transactionally update this pool's projection through the canonical Gateway.
+    /// Standalone Apps retain the legacy local write path for tests.
+    pub fn try_write_config<F: FnOnce(&mut Config)>(&self, f: F) -> Result<Config, String> {
+        let Some(gateway) = self.gateway_owner() else {
+            return Ok(self.write_config(f));
+        };
+        let before = self.read_config();
+        let snapshot = gateway.try_update_pool_view(&self.pool_id, f)?;
+        let proxy_changed = proxy_signature(&before) != proxy_signature(&snapshot);
+        *self.config.write().unwrap() = snapshot.clone();
+        if proxy_changed { self.rebuild_clients(); }
+        Ok(snapshot)
     }
 
     /// The upstream client for provider-scoped calls (inference — classic and
@@ -1161,15 +1184,10 @@ impl App {
         }
     }
 
-    /// Serialize the merged gateway.json content: config fields + a `stats` field
-    /// (with provider_metrics refreshed from live traffic for providers that have
-    /// served since startup). Used by save_all (write) + admin export_config
-    /// (download). Also mirrors the refreshed provider_metrics back into the live
-    /// in-memory stats so the next detected_metrics_for() fallback is current.
-    pub(crate) fn config_plus_stats_json(&self) -> String {
-        // admin::export_config reuses this to serve the merged gateway.json content
-        // as a portable download (config + stats with sampled provider_metrics).
-        let cfg = self.config.read().unwrap().clone();
+    /// Snapshot pool-local statistics and refresh live metrics without calling the
+    /// Gateway; safe for Gateway persistence code to invoke without lock inversion.
+    pub(crate) fn snapshot_stats(&self) -> Stats {
+        let cfg = self.read_config();
         let mut stats = self.stats.lock().unwrap().clone();
         {
             let pool = self.pool.lock().unwrap();
@@ -1183,11 +1201,7 @@ impl App {
                     }
                 }
                 for k in &p.keys {
-                    if let Some(lm) = key_live_metrics_from_pool(&pool, &k.id) {
-                        // Live windows carry fresh rpm/tpm/sr; capacity estimates
-                        // fall back to the persisted value when this key has no
-                        // 429 samples in memory (e.g. after a restart).
-                        let mut lm = lm;
+                    if let Some(mut lm) = key_live_metrics_from_pool(&pool, &k.id) {
                         if lm.capacity_rpm.is_none() || lm.capacity_tpm.is_none() {
                             if let Some(old) = stats.key_metrics.get(&k.id) {
                                 lm.capacity_rpm = lm.capacity_rpm.or(old.capacity_rpm);
@@ -1200,42 +1214,41 @@ impl App {
             }
         }
         stats.prune(now_ms());
+        let mut live = self.stats.lock().unwrap();
+        live.provider_metrics = stats.provider_metrics.clone();
+        live.model_metrics = stats.model_metrics.clone();
+        live.key_metrics = stats.key_metrics.clone();
+        stats
+    }
+
+    /// Serialize standalone config + stats; Gateway-owned Apps delegate to the
+    /// canonical multi-pool document.
+    pub(crate) fn config_plus_stats_json(&self) -> String {
+        if let Some(gateway) = self.gateway_owner() {
+            return gateway.config_plus_stats_json();
+        }
+        let cfg = self.read_config();
+        let stats = self.snapshot_stats();
         let mut val = serde_json::to_value(&cfg).unwrap_or(serde_json::Value::Null);
         if let Some(obj) = val.as_object_mut() {
-            obj.insert(
-                "stats".into(),
-                serde_json::to_value(&stats).unwrap_or(serde_json::Value::Null),
-            );
-        }
-        {
-            let mut live = self.stats.lock().unwrap();
-            live.provider_metrics = stats.provider_metrics.clone();
-            live.model_metrics = stats.model_metrics.clone();
-            live.key_metrics = stats.key_metrics.clone();
+            obj.insert("stats".into(), serde_json::to_value(&stats).unwrap_or(serde_json::Value::Null));
         }
         serde_json::to_string_pretty(&val).unwrap_or_default()
     }
 
-    /// Atomic save of the merged gateway.json (config + stats with sampled
-    /// provider_metrics). All persistence routes through here: the 5s stats flusher,
-    /// the debounced learned-cooldown flusher, and immediate console-change writes.
-    /// Returns false on write failure (callers keep the dirty flag to retry). Also
-    /// deletes the legacy stats.json after the first successful merged write that
-    /// follows a migration (stats.json is removed only once its data is in gateway.json).
+    /// Atomic save for standalone Apps; Gateway-owned Apps delegate so every
+    /// pool's stats and the canonical config are persisted together.
     pub fn save_all(&self) -> bool {
+        if let Some(gateway) = self.gateway_owner() {
+            return gateway.save_all();
+        }
         let pretty = self.config_plus_stats_json();
-        // Temp file + fsync + rename (config::write_atomic): a kill during this
-        // write must leave the previous gateway.json intact and complete, never a
-        // file of the right length full of NUL bytes.
         let renamed = config::write_atomic(&self.config_path, &pretty).is_ok();
         if !renamed {
             eprintln!("[gateway] WARNING: failed to persist gateway.json");
             return false;
         }
-        if self
-            .stats_migrated
-            .swap(false, std::sync::atomic::Ordering::Relaxed)
-        {
+        if self.stats_migrated.swap(false, std::sync::atomic::Ordering::Relaxed) {
             let _ = std::fs::remove_file(&self.stats_path);
         }
         true
@@ -1828,6 +1841,7 @@ fn key_live_metrics_from_pool(
 /// Load stats from gateway.json's `stats` sub-field; if absent (a pre-merge
 /// gateway.json), migrate from the legacy standalone stats.json (returns the stats
 /// + a migrated flag so save_all can delete stats.json after the first merged write).
+#[cfg(test)]
 fn load_stats_merged(
     config_path: &std::path::Path,
     stats_path: &std::path::Path,

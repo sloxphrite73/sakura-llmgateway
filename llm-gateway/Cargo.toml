@@ -15,6 +15,7 @@ futures-util = "0.3"
 uuid = { version = "1", features = ["v4"] }
 rust-embed = "8"
 tiktoken-rs = "0.12.1"
+tower = { version = "0.5", features = ["util"] }
 
 [profile.release]
 opt-level = 3

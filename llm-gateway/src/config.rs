@@ -54,6 +54,10 @@ fn refresh_backup(path: &Path) {
     }
 }
 
+fn default_pool_id() -> String {
+    "default".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApiKey {
     #[serde(default = "crate::new_id")]
@@ -63,6 +67,8 @@ pub struct ApiKey {
     /// via the alias). Empty = display the masked key form instead.
     #[serde(default, alias = "label", skip_serializing_if = "String::is_empty")]
     pub display_name: String,
+    #[serde(default = "default_pool_id")]
+    pub pool_id: String,
     /// Per-key cooldown override in seconds. `None` = use global default.
     #[serde(default)]
     pub cooldown_secs: Option<u64>,
@@ -384,21 +390,6 @@ impl Provider {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AuthSettings {
-    #[serde(default)]
-    pub enabled: bool,
-    /// Bearer tokens accepted on the local /v1 API when enabled.
-    #[serde(default)]
-    pub keys: Vec<String>,
-}
-
-impl Default for AuthSettings {
-    fn default() -> Self {
-        Self { enabled: false, keys: Vec::new() }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Routing strategy layer (spec §2.1, §2.3, §4.2; impl-spec §2.1, §4.2)
 // ---------------------------------------------------------------------------
@@ -502,10 +493,46 @@ pub struct ModelGroup {
     pub entries: Vec<(String, String)>,
 }
 
+fn default_pool_port() -> u16 {
+    8000
+}
+
+/// Per-pool listener and routing execution mode. Shared provider/model
+/// definitions remain on Config; keys refer to their owning pool via pool_id.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PoolConfig {
+    pub id: String,
+    pub name: String,
+    #[serde(default = "default_pool_port")]
+    pub api_port: u16,
+    #[serde(default = "bool_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub mode: StrategyMode,
+}
+
+impl PoolConfig {
+    fn default_pool(api_port: u16, mode: StrategyMode) -> Self {
+        Self {
+            id: "default".into(),
+            name: "默认池".into(),
+            api_port,
+            enabled: true,
+            mode,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub api_port: u16,
+    /// Pool definitions. Empty only before legacy normalization.
+    #[serde(default)]
+    pub pools: Vec<PoolConfig>,
+    /// Number of keys per provider across all pools, computed at pool projection time.
+    #[serde(skip)]
+    pub provider_key_counts: std::collections::BTreeMap<String, usize>,
     pub ui_port: u16,
     /// Default cooldown for a 429'd key (when neither Retry-After nor per-key override exists).
     pub default_cooldown_secs: u64,
@@ -598,7 +625,6 @@ pub struct Config {
     /// credentials may be embedded (`http://user:pass@host:port`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub proxy_url: String,
-    pub auth: AuthSettings,
     pub providers: Vec<Provider>,
     /// Currency -> USD rate (e.g. `{"CNY": 0.14}`), for normalizing `bill_balance`
     /// to USD so the G/H sorts are comparable cross-currency (decision ④A). USD
@@ -624,6 +650,8 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             api_port: 8000,
+            pools: Vec::new(),
+            provider_key_counts: std::collections::BTreeMap::new(),
             ui_port: 8001,
             default_cooldown_secs: 60,
             max_hold_secs: default_max_hold_secs(),
@@ -644,7 +672,6 @@ impl Default for Config {
             upstream_total_timeout_secs: default_upstream_total_timeout_secs(),
             proxy_mode: ProxyMode::default(),
             proxy_url: String::new(),
-            auth: AuthSettings::default(),
             providers: Vec::new(),
             currency_rates: std::collections::BTreeMap::new(),
             strategy: Strategy::default(),
@@ -662,8 +689,90 @@ impl Config {
         let mut cfg: Config = serde_json::from_str(raw)
             .map_err(|e| format!("invalid config: {e}"))?;
         cfg.normalize_strategy();
+        cfg.normalize_pools();
+        cfg.validate_pools()?;
         cfg.validate_proxy_all()?;
         Ok(cfg)
+    }
+
+    /// Migrate the legacy single-pool projection into the canonical pool list.
+    /// This is idempotent and also assigns legacy keys to the default pool.
+    pub fn normalize_pools(&mut self) {
+        if self.pools.is_empty() {
+            self.pools.push(PoolConfig::default_pool(self.api_port, self.strategy.mode));
+        }
+        for provider in &mut self.providers {
+            for key in &mut provider.keys {
+                if key.pool_id.trim().is_empty() {
+                    key.pool_id = default_pool_id();
+                }
+            }
+        }
+    }
+
+    /// Validate pool identity, unique listener ports and per-pool key ownership.
+    pub fn validate_pools(&self) -> Result<(), String> {
+        if self.pools.is_empty() {
+            return Err("at least one pool is required".into());
+        }
+        let mut ids = std::collections::HashSet::new();
+        let mut names = std::collections::HashSet::new();
+        let mut ports = std::collections::HashSet::new();
+        for pool in &self.pools {
+            if pool.id.trim().is_empty() || !ids.insert(pool.id.as_str()) {
+                return Err(format!("pool id `{}` is empty or duplicated", pool.id));
+            }
+            let normalized_name = pool.name.trim().to_lowercase();
+            if normalized_name.is_empty() || !names.insert(normalized_name) {
+                return Err(format!("pool name `{}` is empty or duplicated", pool.name));
+            }
+            if pool.api_port == 0 || !ports.insert(pool.api_port) {
+                return Err(format!("pool `{}` has an invalid or duplicated API port", pool.id));
+            }
+        }
+        if self.ui_port == 0 {
+            return Err("the management UI port must be between 1 and 65535".into());
+        }
+        if ports.contains(&self.ui_port) {
+            return Err("the management UI port cannot be shared with a pool API port".into());
+        }
+        let mut provider_ids = std::collections::HashSet::new();
+        let mut key_ids = std::collections::HashSet::new();
+        let mut secrets: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+        for provider in &self.providers {
+            if provider.id.trim().is_empty() || !provider_ids.insert(provider.id.as_str()) {
+                return Err(format!("provider id `{}` is empty or duplicated", provider.id));
+            }
+            for key in &provider.keys {
+                if key.id.trim().is_empty() || !key_ids.insert(key.id.as_str()) {
+                    return Err(format!("key id `{}` is empty or duplicated", key.id));
+                }
+                if !ids.contains(key.pool_id.as_str()) {
+                    return Err(format!("key `{}` refers to unknown pool `{}`", key.id, key.pool_id));
+                }
+                if let Some(previous_pool) = secrets.insert(&key.key, &key.pool_id) {
+                    if previous_pool != key.pool_id {
+                        return Err(format!("the same API key is assigned to multiple pools (including `{previous_pool}` and `{}`)", key.pool_id));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Build a single-pool compatibility projection for existing App/runtime code.
+    /// The global key counts are captured before filtering so shared provider quota
+    /// limits can still be apportioned across keys owned by other pools.
+    pub fn for_pool(&self, pool_id: &str) -> Option<Config> {
+        let pool = self.pools.iter().find(|p| p.id == pool_id)?;
+        let mut config = self.clone();
+        config.provider_key_counts = self.providers.iter().map(|p| (p.id.clone(), p.keys.len())).collect();
+        for provider in &mut config.providers {
+            provider.keys.retain(|key| key.pool_id == pool_id);
+        }
+        config.api_port = pool.api_port;
+        config.strategy.mode = pool.mode;
+        Some(config)
     }
 
     /// Strict (mode, url) validation for every level — the import paths'
@@ -722,7 +831,8 @@ impl Config {
 
     pub fn load(path: &Path) -> ConfigResult<Self> {
         if !path.exists() {
-            let cfg = Config::default();
+            let mut cfg = Config::default();
+            cfg.normalize_pools();
             cfg.save(path)?;
             return Ok(cfg);
         }
@@ -777,6 +887,10 @@ impl Config {
         let mut cfg: Config = serde_json::from_str(raw)
             .map_err(|e| format!("failed to parse {}: {e}", path.display()))?;
         cfg.normalize_strategy();
+        cfg.normalize_pools();
+        if let Err(err) = cfg.validate_pools() {
+            eprintln!("[gateway] WARNING: invalid pool config: {err}");
+        }
         // Startup load is lenient about proxy fields: never refuse to start.
         cfg.fix_proxy_lenient();
         Ok(cfg)
@@ -1113,6 +1227,87 @@ mod tests {
             r#"{"providers":[{"id":"p","name":"P","base_url":"http://p","proxy_url":"garbage","keys":[],"models":[]}]}"#
         )
         .is_err());
+    }
+
+    #[test]
+    fn legacy_config_migrates_to_default_pool_and_roundtrips() {
+        let mut cfg: Config = serde_json::from_str(
+            r#"{"api_port":8123,"strategy":{"mode":"classic"},"auth":{"enabled":true,"keys":["legacy"]},"providers":[{"id":"p","name":"P","base_url":"http://p","keys":[{"id":"k","key":"secret"}]}]}"#,
+        ).unwrap();
+        cfg.normalize_pools();
+        assert_eq!(cfg.pools.len(), 1);
+        assert_eq!(cfg.pools[0].id, "default");
+        assert_eq!(cfg.pools[0].api_port, 8123);
+        assert_eq!(cfg.pools[0].mode, StrategyMode::Classic);
+        assert_eq!(cfg.providers[0].keys[0].pool_id, "default");
+        cfg.validate_pools().unwrap();
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(!json.contains("\"auth\""), "legacy auth must be discarded: {json}");
+        let roundtrip: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(roundtrip.pools[0].id, "default");
+        assert_eq!(roundtrip.providers[0].keys[0].pool_id, "default");
+    }
+
+    #[test]
+    fn pool_validation_rejects_duplicate_ids_names_ports_unknown_pool_and_cross_pool_secret() {
+        let base = r#"{"pools":[{"id":"a","name":"A","api_port":8000},{"id":"b","name":"B","api_port":8002}],"providers":[{"id":"p","name":"P","base_url":"http://p","keys":[{"id":"ka","key":"secret","pool_id":"a"},{"id":"kb","key":"secret","pool_id":"b"}]}]}"#;
+        let cfg: Config = serde_json::from_str(base).unwrap();
+        assert!(cfg.validate_pools().unwrap_err().contains("multiple pools"));
+
+        let duplicate_port: Config = serde_json::from_str(
+            r#"{"pools":[{"id":"a","name":"A","api_port":8000},{"id":"b","name":"B","api_port":8000}]}"#,
+        ).unwrap();
+        assert!(duplicate_port.validate_pools().unwrap_err().contains("duplicated API port"));
+
+        let duplicate_id: Config = serde_json::from_str(
+            r#"{"pools":[{"id":"a","name":"A","api_port":8000},{"id":"a","name":"B","api_port":8001}]}"#,
+        ).unwrap();
+        assert!(duplicate_id.validate_pools().unwrap_err().contains("duplicated"));
+
+        let duplicate_name: Config = serde_json::from_str(
+            r#"{"pools":[{"id":"a","name":"Same","api_port":8000},{"id":"b","name":" same ","api_port":8001}]}"#,
+        ).unwrap();
+        assert!(duplicate_name.validate_pools().unwrap_err().contains("name"));
+
+        let unknown: Config = serde_json::from_str(
+            r#"{"pools":[{"id":"a","name":"A","api_port":8000}],"providers":[{"id":"p","name":"P","base_url":"http://p","keys":[{"id":"k","key":"secret","pool_id":"missing"}]}]}"#,
+        ).unwrap();
+        assert!(unknown.validate_pools().unwrap_err().contains("unknown pool"));
+
+        let duplicate_provider: Config = serde_json::from_str(
+            r#"{"pools":[{"id":"a","name":"A","api_port":8000}],"providers":[{"id":"p","name":"P1","base_url":"http://p1"},{"id":"p","name":"P2","base_url":"http://p2"}]}"#,
+        ).unwrap();
+        assert!(duplicate_provider.validate_pools().unwrap_err().contains("provider id"));
+
+        let duplicate_key_id: Config = serde_json::from_str(
+            r#"{"pools":[{"id":"a","name":"A","api_port":8000},{"id":"b","name":"B","api_port":8002}],"providers":[{"id":"p","name":"P","base_url":"http://p","keys":[{"id":"same","key":"one","pool_id":"a"},{"id":"same","key":"two","pool_id":"b"}]}]}"#,
+        ).unwrap();
+        assert!(duplicate_key_id.validate_pools().unwrap_err().contains("key id"));
+    }
+
+    #[test]
+    fn for_pool_filters_keys_but_retains_global_provider_counts() {
+        let mut cfg: Config = serde_json::from_str(
+            r#"{"pools":[{"id":"a","name":"A","api_port":8000,"mode":"classic"},{"id":"b","name":"B","api_port":8002,"mode":"ttft"}],"providers":[{"id":"p","name":"P","base_url":"http://p","keys":[{"id":"ka","key":"one","pool_id":"a"},{"id":"kb","key":"two","pool_id":"b"}]}]}"#,
+        ).unwrap();
+        cfg.normalize_pools();
+        cfg.validate_pools().unwrap();
+        let a = cfg.for_pool("a").unwrap();
+        assert_eq!(a.api_port, 8000);
+        assert_eq!(a.strategy.mode, StrategyMode::Classic);
+        assert_eq!(a.providers[0].keys.len(), 1);
+        assert_eq!(a.providers[0].keys[0].id, "ka");
+        assert_eq!(a.provider_key_counts.get("p"), Some(&2));
+        assert!(cfg.for_pool("missing").is_none());
+    }
+
+    #[test]
+    fn parse_str_normalizes_and_validates_pools() {
+        let cfg = Config::parse_str(r#"{"api_port":8123}"#).unwrap();
+        assert_eq!(cfg.pools[0].api_port, 8123);
+        assert!(Config::parse_str(
+            r#"{"pools":[{"id":"a","name":"A","api_port":8000},{"id":"b","name":"B","api_port":8000}]}"#
+        ).is_err());
     }
 
     #[test]

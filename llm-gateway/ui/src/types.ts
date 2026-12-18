@@ -1,5 +1,19 @@
 /* Server response shapes (admin REST API) — mirrors llm-gateway/src/admin.rs. */
 
+export interface PoolInfo {
+  id: string;
+  name: string;
+  api_port: number;
+  enabled: boolean;
+  mode: 'ttft' | 'classic';
+  key_count: number;
+  bound_port?: number;
+  error?: string;
+  restart_required?: boolean;
+  in_flight?: number;
+}
+export interface PoolsResponse { pools: PoolInfo[]; restart_required: boolean; }
+
 export interface KeyMetrics {
   success_rate?: number;
   rpm?: number;
